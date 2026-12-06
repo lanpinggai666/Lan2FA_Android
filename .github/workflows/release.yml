@@ -1,0 +1,111 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Test, Build & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses & install build-tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "build-tools;36.0.0" "platform-tools"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x ./gradlew
+
+      - name: Run JUnit unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon --no-configuration-cache
+
+      - name: Build Release APK (R8 minified)
+        run: ./gradlew assembleRelease --no-daemon --no-configuration-cache
+
+      - name: Align & Sign Release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${{ inputs.tag }}" ]]; then
+            TAG_NAME="${{ inputs.tag }}"
+          fi
+          echo "RELEASE_TAG=${TAG_NAME}" >> "$GITHUB_ENV"
+
+          BUILD_TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          OUT_DIR="release_artifacts"
+          mkdir -p "${OUT_DIR}"
+
+          ALIGNED_APK="${OUT_DIR}/aligned.tmp.apk"
+          "${BUILD_TOOLS}/zipalign" -f -p 4 "${UNSIGNED_APK}" "${ALIGNED_APK}"
+
+          if [[ -n "${KEYSTORE_BASE64}" && -n "${KEYSTORE_PASSWORD}" && -n "${KEY_ALIAS}" && -n "${KEY_PASSWORD}" ]]; then
+            echo "${KEYSTORE_BASE64}" | base64 --decode > "${OUT_DIR}/release.jks"
+            SIGNED_APK="${OUT_DIR}/Lan2FA-${TAG_NAME}-release.apk"
+            "${BUILD_TOOLS}/apksigner" sign \
+              --ks "${OUT_DIR}/release.jks" \
+              --ks-key-alias "${KEY_ALIAS}" \
+              --ks-pass "env:KEYSTORE_PASSWORD" \
+              --key-pass "env:KEY_PASSWORD" \
+              --out "${SIGNED_APK}" \
+              "${ALIGNED_APK}"
+            "${BUILD_TOOLS}/apksigner" verify "${SIGNED_APK}"
+            rm -f "${OUT_DIR}/release.jks" "${SIGNED_APK}.idsig"
+          else
+            echo "::warning::Release keystore secrets not configured; publishing unsigned APK."
+            cp "${ALIGNED_APK}" "${OUT_DIR}/Lan2FA-${TAG_NAME}-release-unsigned.apk"
+          fi
+
+          rm -f "${ALIGNED_APK}"
+          (cd "${OUT_DIR}" && sha256sum *.apk > SHA256SUMS.txt)
+          ls -lh "${OUT_DIR}"
+
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lan2FA-${{ env.RELEASE_TAG }}
+          path: release_artifacts/*
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Lan2FA Android ${{ env.RELEASE_TAG }}
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
+          generate_release_notes: true
+          files: |
+            release_artifacts/*.apk
+            release_artifacts/SHA256SUMS.txt

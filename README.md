@@ -7,7 +7,7 @@
 
   一种多端储存，加密，同步2FA（MFA）密钥的解决方案。支持Windows，Android，Web三端同步，支持自部署同步服务。
   
-[![最新版本](https://img.shields.io/github/v/release/lanpinggai/Lan2FA_Android?include_prereleases&sort=semver&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=2f80ed)](https://github.com/lanpinggai666/Lan2FA_Android/releases)
+[![最新版本](https://img.shields.io/github/v/release/lanpinggai666/Lan2FA_Android?include_prereleases&sort=semver&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=2f80ed)](https://github.com/lanpinggai666/Lan2FA_Android/releases)
 [![下载量](https://img.shields.io/github/downloads/lanpinggai666/Lan2FA_Android/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F&color=2ea44f)](https://github.com/lanpinggai666/Lan2FA_Android/releases)
 [![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Android%208%20%E4%BB%A5%E4%B8%8A%20-0078D4)](#-系统要求)
 [![许可证](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-A42E2B?logo=gnu&logoColor=white)](LICENSE)
@@ -43,8 +43,50 @@
 
 ## 构建与运行
 
-- 支持Android 8.0+系统运行
-- 构建请先安装对应的Android SDK，运行gradlew.bat
+### 环境要求
+- **运行系统**：Android 8.0（API 26）及以上
+- **开发工具**：Android Studio（支持 AGP 9.5+）或命令行环境
+- **JDK**：JDK 25（项目已配置 `gradle/gradle-daemon-jvm.properties`，Android Studio 内置 JBR 25 可直接使用）
+- **Android SDK**：Compile SDK 37、Target SDK 35、Build Tools `36.0.0`
+
+### 本地命令行构建
+
+1. 克隆仓库并配置 `local.properties`（指向本机 Android SDK 路径，例如 `sdk.dir=C\:\\Users\\<用户名>\\AppData\\Local\\Android\\Sdk`）：
+   ```bash
+   git clone https://github.com/lanpinggai666/Lan2FA_Android.git
+   cd Lan2FA_Android
+   ```
+
+2. 运行全部 JUnit 单元测试（覆盖 HOTP/TOTP/Steam、`.lanp` v1 加解密、PKCE、双向合并与迁移码解析）：
+   ```bash
+   # Windows PowerShell
+   .\gradlew.bat testDebugUnitTest --no-configuration-cache
+
+   # macOS / Linux
+   ./gradlew testDebugUnitTest --no-configuration-cache
+   ```
+
+3. 构建 Debug APK（可直接安装调试）：
+   ```bash
+   .\gradlew.bat assembleDebug --no-configuration-cache
+   ```
+   输出路径：`app/build/outputs/apk/debug/app-debug.apk`
+
+4. 构建 Release APK（已启用 R8 代码混淆、资源压缩与日志剥离）：
+   ```bash
+   .\gradlew.bat assembleRelease --no-configuration-cache
+   ```
+   输出路径：`app/build/outputs/apk/release/app-release-unsigned.apk`（在 Android Studio 中可通过 **Build → Generate Signed App Bundle / APK** 直接签名打包，或使用 `zipalign` + `apksigner` 手动签名）。
+
+### GitHub Actions 自动发布
+
+仓库已配置 [`.github/workflows/release.yml`](.github/workflows/release.yml)，推送 `v*` 标签（如 `git tag v1.0.0 && git push origin v1.0.0`）或在 Actions 页面手动触发即可自动运行单元测试、编译 Release APK 并发布 GitHub Release（附带 `SHA256SUMS.txt`）。
+
+如需在 CI 中自动完成正式签名，在仓库 **Settings → Secrets and variables → Actions** 中配置以下 4 个 Secret 即可（未配置时自动输出未签名包）：
+- `KEYSTORE_BASE64`：正式 `.jks` / `.keystore` 文件的 Base64 编码
+- `KEYSTORE_PASSWORD`：Keystore 密码
+- `KEY_ALIAS`：签名密钥别名
+- `KEY_PASSWORD`：密钥密码
 
 
 
