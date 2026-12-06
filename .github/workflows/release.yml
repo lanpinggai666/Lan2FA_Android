@@ -29,13 +29,12 @@ jobs:
           distribution: temurin
           java-version: "25"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Accept Android SDK licenses & install build-tools
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "build-tools;36.0.0" "platform-tools"
+          SDKMANAGER=$(command -v sdkmanager || find "${ANDROID_HOME}/cmdline-tools" -name sdkmanager -type f | head -n 1)
+          echo "Using sdkmanager: ${SDKMANAGER}"
+          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
+          "${SDKMANAGER}" "build-tools;36.0.0" "platform-tools"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -104,8 +103,8 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: Lan2FA Android ${{ env.RELEASE_TAG }}
+          body_path: release.md
           prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
-          generate_release_notes: true
           files: |
             release_artifacts/*.apk
             release_artifacts/SHA256SUMS.txt
