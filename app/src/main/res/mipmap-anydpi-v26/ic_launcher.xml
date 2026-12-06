@@ -1,6 +1,85 @@
 <?xml version="1.0" encoding="utf-8"?>
-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@drawable/ic_launcher_background" />
-    <foreground android:drawable="@drawable/ic_launcher_foreground" />
-    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
-</adaptive-icon>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+
+    <!-- Lower Part of Key (Shaft + Two Rounded Teeth) -->
+    <path android:pathData="M254,274 H258 A22,22 0 0,1 280,296 V414 A22,22 0 0,1 258,436 H254 A22,22 0 0,1 232,414 V296 A22,22 0 0,1 254,274 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="120"
+                android:startY="90"
+                android:endX="390"
+                android:endY="440"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF1A94FF" />
+                <item android:offset="0.48" android:color="#FF0078D4" />
+                <item android:offset="1.0" android:color="#FF00529B" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <path android:pathData="M282,336 H318 A16,16 0 0,1 334,352 V354 A16,16 0 0,1 318,370 H282 A16,16 0 0,1 266,354 V352 A16,16 0 0,1 282,336 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="120"
+                android:startY="90"
+                android:endX="390"
+                android:endY="440"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF1A94FF" />
+                <item android:offset="0.48" android:color="#FF0078D4" />
+                <item android:offset="1.0" android:color="#FF00529B" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <path android:pathData="M281,388 H303 A15,15 0 0,1 318,403 V405 A15,15 0 0,1 303,420 H281 A15,15 0 0,1 266,405 V403 A15,15 0 0,1 281,388 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="120"
+                android:startY="90"
+                android:endX="390"
+                android:endY="440"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF1A94FF" />
+                <item android:offset="0.48" android:color="#FF0078D4" />
+                <item android:offset="1.0" android:color="#FF00529B" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- BSOD Blue Cloud (Top) -->
+    <path android:pathData="M 154,294 C 114,294 84,264 84,226 C 84,191 110,163 144,159 C 155,118 193,88 238,88 C 286,88 326,121 334,166 C 341,164 349,162 358,162 C 397,162 428,192 428,228 C 428,265 398,294 360,294 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="120"
+                android:startY="90"
+                android:endX="390"
+                android:endY="440"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF1A94FF" />
+                <item android:offset="0.48" android:color="#FF0078D4" />
+                <item android:offset="1.0" android:color="#FF00529B" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle Fluent Gloss on Cloud -->
+    <path android:pathData="M 154,294 C 114,294 84,264 84,226 C 84,191 110,163 144,159 C 155,118 193,88 238,88 C 286,88 326,121 334,166 C 341,164 349,162 358,162 C 397,162 428,192 428,228 C 428,265 398,294 360,294 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="256"
+                android:startY="94"
+                android:endX="256"
+                android:endY="294"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#38FFFFFF" />
+                <item android:offset="0.55" android:color="#00FFFFFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>
