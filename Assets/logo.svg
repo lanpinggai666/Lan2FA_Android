@@ -14,8 +14,7 @@
     </linearGradient>
   </defs>
 
-  <!-- Pure White Background -->
-  <rect width="512" height="512" rx="112" fill="#FFFFFF" />
+  <!-- Transparent Background -->
 
   <!-- Lower Part of Key (Shaft + Two Rounded Teeth) -->
   <g fill="url(#bsodBlue)">

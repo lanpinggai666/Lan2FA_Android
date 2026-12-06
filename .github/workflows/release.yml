@@ -83,8 +83,23 @@ jobs:
             "${BUILD_TOOLS}/apksigner" verify "${SIGNED_APK}"
             rm -f "${OUT_DIR}/release.jks" "${SIGNED_APK}.idsig"
           else
-            echo "::warning::Release keystore secrets not configured; publishing unsigned APK."
-            cp "${ALIGNED_APK}" "${OUT_DIR}/Lan2FA-${TAG_NAME}-release-unsigned.apk"
+            echo "::warning::Release keystore secrets not configured; generating temporary self-signed certificate so APK is directly installable."
+            keytool -genkeypair -v \
+              -keystore "${OUT_DIR}/temp.jks" \
+              -alias lan2fa \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Lan2FA, OU=Android, O=Lan2FA, L=CN, ST=CN, C=CN"
+            SIGNED_APK="${OUT_DIR}/Lan2FA-${TAG_NAME}-release.apk"
+            "${BUILD_TOOLS}/apksigner" sign \
+              --ks "${OUT_DIR}/temp.jks" \
+              --ks-key-alias lan2fa \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              --out "${SIGNED_APK}" \
+              "${ALIGNED_APK}"
+            "${BUILD_TOOLS}/apksigner" verify "${SIGNED_APK}"
+            rm -f "${OUT_DIR}/temp.jks" "${SIGNED_APK}.idsig"
           fi
 
           rm -f "${ALIGNED_APK}"
