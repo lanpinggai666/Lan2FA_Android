@@ -686,26 +686,21 @@ class SyncApiClient(
             }
 
             // 4. Encrypt merged vault into .lanp v1 locally & PUT over TLS
-            val plainBytes = OtpUriParser.exportVaultBundleToJson(
-                merged.mergedAccounts,
-                merged.mergedTombstones,
-                effectiveLockMode
-            ).toByteArray(Charsets.UTF_8)
-
-            val encryptedBytes = try {
-                if (encryptKeyChars.size < LanpCrypto.MIN_PASSWORD_LENGTH) null
-                else LanpCrypto.encrypt(plainBytes, encryptKeyChars)
-            } catch (_: Exception) {
-                null
-            } finally {
-                plainBytes.fill(0)
-                encryptKeyChars.fill('\u0000')
-            }
+            val encryptedBytes = encryptVaultPayload(
+                accounts = merged.mergedAccounts,
+                tombstones = merged.mergedTombstones,
+                lockMode = effectiveLockMode,
+                keyChars = encryptKeyChars
+            )
 
             if (encryptedBytes == null) {
                 return@withContext SyncVaultResult(
                     SyncStatus.SYNC_PASSWORD_REQUIRED,
-                    errorMessage = "密码长度需至少 4 位"
+                    errorMessage = if (effectiveLockMode == SyncLockMode.NONE) {
+                        "加密失败"
+                    } else {
+                        "密码长度需至少 ${LanpCrypto.MIN_PASSWORD_LENGTH} 位"
+                    }
                 ) to credUpdated
             }
 
@@ -811,20 +806,22 @@ class SyncApiClient(
             return@withContext SyncVaultResult(SyncStatus.INVALID_SERVER_URL, errorMessage = urlCheck.error) to false
         }
 
-        val plainBytes = OtpUriParser.exportVaultBundleToJson(accounts, tombstones, targetLockMode)
-            .toByteArray(Charsets.UTF_8)
-        val encryptedBytes = try {
-            if (keyChars.size < LanpCrypto.MIN_PASSWORD_LENGTH) null
-            else LanpCrypto.encrypt(plainBytes, keyChars)
-        } catch (_: Exception) {
-            null
-        } finally {
-            plainBytes.fill(0)
-            keyChars.fill('\u0000')
-        }
+        val encryptedBytes = encryptVaultPayload(
+            accounts = accounts,
+            tombstones = tombstones,
+            lockMode = targetLockMode,
+            keyChars = keyChars
+        )
 
         if (encryptedBytes == null) {
-            return@withContext SyncVaultResult(SyncStatus.SYNC_PASSWORD_REQUIRED, errorMessage = "加密失败") to false
+            return@withContext SyncVaultResult(
+                SyncStatus.SYNC_PASSWORD_REQUIRED,
+                errorMessage = if (targetLockMode == SyncLockMode.NONE) {
+                    "加密失败"
+                } else {
+                    "密码长度需至少 ${LanpCrypto.MIN_PASSWORD_LENGTH} 位"
+                }
+            ) to false
         }
 
         val payloadB64 = Base64.getEncoder().encodeToString(encryptedBytes)
@@ -1034,6 +1031,28 @@ class SyncApiClient(
             RawHttpResponse(error = "无法连接到服务器，请检查网络与地址")
         } catch (_: Exception) {
             RawHttpResponse(error = "网络请求异常")
+        }
+    }
+
+    /**
+     * Serializes the vault bundle and encrypts it as `.lanp` v1 while wiping sensitive buffers.
+     */
+    private fun encryptVaultPayload(
+        accounts: List<OtpAccount>,
+        tombstones: List<DeletedAccountTombstone>,
+        lockMode: SyncLockMode,
+        keyChars: CharArray
+    ): ByteArray? {
+        val plainBytes = OtpUriParser.exportVaultBundleToJson(accounts, tombstones, lockMode)
+            .toByteArray(Charsets.UTF_8)
+        return try {
+            if (keyChars.size < LanpCrypto.MIN_PASSWORD_LENGTH) null
+            else LanpCrypto.encrypt(plainBytes, keyChars)
+        } catch (_: Exception) {
+            null
+        } finally {
+            plainBytes.fill(0)
+            keyChars.fill('\u0000')
         }
     }
 

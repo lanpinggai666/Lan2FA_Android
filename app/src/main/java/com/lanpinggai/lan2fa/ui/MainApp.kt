@@ -89,6 +89,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lanpinggai.lan2fa.core.crypto.LanpCrypto
+import com.lanpinggai.lan2fa.core.crypto.PasswordHasher
 import com.lanpinggai.lan2fa.ui.components.AccountEditorSheet
 import com.lanpinggai.lan2fa.ui.components.BiometricHelper
 import com.lanpinggai.lan2fa.ui.components.DeleteAccountDialog
@@ -634,6 +636,7 @@ fun MainApp(
                 subtitle = "请输入导出时设置的加密密码。",
                 label = "备份密码",
                 requireConfirm = false,
+                minLength = 1,
                 externalError = dialog.error,
                 confirmButtonText = "确定",
                 onDismiss = viewModel::dismissDialog,
@@ -669,9 +672,10 @@ fun MainApp(
         is ActiveDialog.SetAppPassword -> {
             PasswordPromptDialog(
                 title = if (dialog.isChange) "修改应用锁密码" else "设置应用锁密码",
-                subtitle = "密码至少 4 位。",
+                subtitle = "密码至少 ${PasswordHasher.MIN_PASSWORD_LENGTH} 位。",
                 label = "应用锁密码",
                 requireConfirm = true,
+                minLength = PasswordHasher.MIN_PASSWORD_LENGTH,
                 confirmButtonText = "保存",
                 onDismiss = viewModel::dismissDialog,
                 onConfirm = { pw -> viewModel.confirmSetAppPassword(pw) }
@@ -681,9 +685,10 @@ fun MainApp(
         is ActiveDialog.ExportLanpPassword -> {
             PasswordPromptDialog(
                 title = "设置加密密码",
-                subtitle = "密码至少 4 位。",
+                subtitle = "密码至少 ${LanpCrypto.MIN_PASSWORD_LENGTH} 位。",
                 label = "加密密码",
                 requireConfirm = true,
+                minLength = LanpCrypto.MIN_PASSWORD_LENGTH,
                 externalError = dialog.error,
                 confirmButtonText = "选择保存位置",
                 onDismiss = viewModel::dismissDialog,

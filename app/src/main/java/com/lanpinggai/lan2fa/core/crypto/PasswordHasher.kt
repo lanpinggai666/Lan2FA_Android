@@ -11,7 +11,7 @@ object PasswordHasher {
     const val PBKDF2_ITERATIONS = 200_000
     const val SALT_BYTES = 16
     const val HASH_BYTES = 32
-    const val MIN_PASSWORD_LENGTH = 4
+    const val MIN_PASSWORD_LENGTH = 6
 
     private val secureRandom = SecureRandom()
 

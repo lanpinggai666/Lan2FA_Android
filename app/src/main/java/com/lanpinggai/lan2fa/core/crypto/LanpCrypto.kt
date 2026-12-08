@@ -38,7 +38,7 @@ object LanpCrypto {
     const val DEFAULT_ITERATIONS = 300_000
     const val MIN_ITERATIONS = 10_000
     const val MAX_ITERATIONS = 5_000_000
-    const val MIN_PASSWORD_LENGTH = 4
+    const val MIN_PASSWORD_LENGTH = 6
     const val MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
 
     private val secureRandom = SecureRandom()

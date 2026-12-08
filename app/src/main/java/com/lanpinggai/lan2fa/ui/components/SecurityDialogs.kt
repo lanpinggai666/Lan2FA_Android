@@ -127,7 +127,7 @@ fun PasswordPromptDialog(
             Button(
                 onClick = {
                     if (password.length < minLength) {
-                        localError = "${label}长度至少需要 $minLength 位"
+                        localError = if (minLength <= 1) "请输入${label}" else "${label}长度至少需要 $minLength 位"
                         return@Button
                     }
                     if (requireConfirm && password != confirmPassword) {

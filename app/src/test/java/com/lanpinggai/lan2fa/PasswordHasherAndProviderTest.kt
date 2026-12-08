@@ -46,7 +46,10 @@ class PasswordHasherAndProviderTest {
 
     @Test
     fun passwordHasher_pbkdf2_200k_hashAndVerify() {
+        assertEquals(6, PasswordHasher.MIN_PASSWORD_LENGTH)
         assertNull(PasswordHasher.hashPassword("123"))
+        assertNull(PasswordHasher.hashPassword("12345"))
+        assertNotNull(PasswordHasher.hashPassword("123456"))
 
         val hashed = PasswordHasher.hashPassword("Lan2FA#2026")
         assertNotNull(hashed)

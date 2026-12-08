@@ -778,6 +778,16 @@ class MainViewModel @Inject constructor(
     }
 
     fun confirmExportLanpPassword(password: String) {
+        if (password.length < LanpCrypto.MIN_PASSWORD_LENGTH) {
+            _uiState.update {
+                it.copy(
+                    activeDialog = ActiveDialog.ExportLanpPassword(
+                        error = "加密密码长度至少需要 ${LanpCrypto.MIN_PASSWORD_LENGTH} 位"
+                    )
+                )
+            }
+            return
+        }
         pendingExportPassword?.fill('\u0000')
         pendingExportPassword = password.toCharArray()
         _uiState.update { it.copy(activeDialog = ActiveDialog.None) }
@@ -975,7 +985,7 @@ class MainViewModel @Inject constructor(
                 PasswordHasher.hashPassword(newPassword)
             }
             if (hashed == null) {
-                emitSnackbar("密码长度至少 4 位")
+                emitSnackbar("密码长度至少 ${PasswordHasher.MIN_PASSWORD_LENGTH} 位")
                 return@launch
             }
             updateSettings {
@@ -1480,13 +1490,22 @@ class MainViewModel @Inject constructor(
                 SyncStatus.SYNC_PASSWORD_REQUIRED -> {
                     overrideDecrypt.fill('\u0000')
                     overrideEncrypt.fill('\u0000')
+                    var banner: String? = null
+                    if (syncCredentials.hasSyncPassword() &&
+                        syncCredentials.syncPassword.size < LanpCrypto.MIN_PASSWORD_LENGTH
+                    ) {
+                        syncCredentials.clearSyncPassword()
+                        _uiState.update { it.copy(hasCachedSyncPassword = false) }
+                        banner = result.errorMessage.takeIf { it.isNotBlank() }
+                    }
                     if (!silent) {
                         orchestrateSync(
                             remoteHasVaultHint = result.remoteHasVault,
                             remoteLockModeHint = result.remoteLockMode,
                             silent = false,
                             allowDowngrade = false,
-                            forcePush = forcePush
+                            forcePush = forcePush,
+                            errorBanner = banner
                         )
                     }
                 }

@@ -113,6 +113,23 @@ class LanpCryptoTest {
         assertNull(LanpCrypto.decrypt(encrypted.copyOfRange(0, encrypted.size - 1), "correct-password"))
     }
 
+    @Test
+    fun lanpV1_enforcesMinimum6CharPasswordOnEncrypt() {
+        assertEquals(6, LanpCrypto.MIN_PASSWORD_LENGTH)
+        val plain = """{"format":"Lan2FA","version":1,"lockMode":"none","lockEnabled":false,"accounts":[],"tombstones":[]}"""
+
+        var rejectedShort = false
+        try {
+            LanpCrypto.encrypt(plain, "12345", iterations = 10_000)
+        } catch (_: IllegalArgumentException) {
+            rejectedShort = true
+        }
+        assertTrue("Passwords shorter than 6 characters must be rejected", rejectedShort)
+
+        val encrypted = LanpCrypto.encrypt(plain, "123456", iterations = 10_000)
+        assertEquals(plain, LanpCrypto.decrypt(encrypted, "123456"))
+    }
+
     private fun flipBit(src: ByteArray, index: Int): ByteArray =
         src.copyOf().also { it[index] = (it[index].toInt() xor 0x01).toByte() }
 
