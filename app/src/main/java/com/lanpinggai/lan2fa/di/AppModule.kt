@@ -7,6 +7,7 @@ import com.lanpinggai.lan2fa.data.qr.QrImageDecoder
 import com.lanpinggai.lan2fa.data.storage.IconRepository
 import com.lanpinggai.lan2fa.data.storage.VaultStorage
 import com.lanpinggai.lan2fa.data.sync.SyncApiClient
+import com.lanpinggai.lan2fa.data.update.UpdateRepository
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -87,4 +88,12 @@ object AppModule {
     fun provideQrImageDecoder(
         @ApplicationContext context: Context
     ): QrImageDecoder = QrImageDecoder(context)
+
+    @Provides
+    @Singleton
+    fun provideUpdateRepository(
+        @ApplicationContext context: Context,
+        okHttpClient: OkHttpClient,
+        json: Json
+    ): UpdateRepository = UpdateRepository(context, okHttpClient, json)
 }

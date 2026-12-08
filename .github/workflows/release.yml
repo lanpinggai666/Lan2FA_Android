@@ -42,11 +42,30 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
 
+      - name: Resolve release version from tag
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${{ inputs.tag }}" ]]; then
+            TAG_NAME="${{ inputs.tag }}"
+          fi
+          echo "RELEASE_TAG=${TAG_NAME}" >> "$GITHUB_ENV"
+
+          GRADLE_VER_ARGS=""
+          if [[ "${TAG_NAME}" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            MAJ="${BASH_REMATCH[1]}"
+            MIN="${BASH_REMATCH[2]}"
+            PAT="${BASH_REMATCH[3]}"
+            VER_NAME="${TAG_NAME#v}"
+            VER_CODE=$((10#$MAJ * 10000 + 10#$MIN * 100 + 10#$PAT))
+            GRADLE_VER_ARGS="-PLAN2FA_VERSION_NAME=${VER_NAME} -PLAN2FA_VERSION_CODE=${VER_CODE}"
+          fi
+          echo "GRADLE_VER_ARGS=${GRADLE_VER_ARGS}" >> "$GITHUB_ENV"
+
       - name: Run JUnit unit tests
-        run: ./gradlew testDebugUnitTest --no-daemon --no-configuration-cache
+        run: ./gradlew testDebugUnitTest --no-daemon --no-configuration-cache ${GRADLE_VER_ARGS}
 
       - name: Build Release APK (R8 minified)
-        run: ./gradlew assembleRelease --no-daemon --no-configuration-cache
+        run: ./gradlew assembleRelease --no-daemon --no-configuration-cache ${GRADLE_VER_ARGS}
 
       - name: Align & Sign Release APK
         env:
@@ -56,11 +75,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          TAG_NAME="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${{ inputs.tag }}" ]]; then
-            TAG_NAME="${{ inputs.tag }}"
-          fi
-          echo "RELEASE_TAG=${TAG_NAME}" >> "$GITHUB_ENV"
+          TAG_NAME="${RELEASE_TAG}"
 
           BUILD_TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
           UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"

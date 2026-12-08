@@ -9,18 +9,21 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.EnhancedEncryption
-import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Password
 import androidx.compose.material.icons.outlined.PrivacyTip
 import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -49,6 +52,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.lanpinggai.lan2fa.BuildConfig
 import com.lanpinggai.lan2fa.domain.model.AppSettings
+import com.lanpinggai.lan2fa.domain.model.AppUpdateRelease
 import com.lanpinggai.lan2fa.domain.model.AutoLockPolicy
 import com.lanpinggai.lan2fa.domain.model.ThemeMode
 import com.lanpinggai.lan2fa.ui.components.BiometricHelper
@@ -71,6 +75,12 @@ fun SettingsScreen(
     onSelectAutoLockPolicy: (AutoLockPolicy) -> Unit,
     onLockNow: () -> Unit,
     onExportEncryptedLanp: () -> Unit,
+    isCheckingUpdate: Boolean,
+    availableUpdate: AppUpdateRelease?,
+    updateStatusNote: String?,
+    onToggleAutoCheckUpdates: (Boolean) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -264,22 +274,85 @@ fun SettingsScreen(
             }
         }
 
-        // 5. About
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier.fillMaxWidth()
+        // 5. About & App Updates
+        SettingsSectionCard(
+            title = "关于与更新",
+            icon = Icons.Outlined.SystemUpdate
         ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
+            SettingsSwitchRow(
+                title = "自动检查更新",
+                subtitle = "",
+                checked = settings.autoCheckUpdates,
+                onCheckedChange = onToggleAutoCheckUpdates
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Lan2FA for Android", style = MaterialTheme.typography.titleSmall)
                 Text(
                     text = "版本 ${BuildConfig.VERSION_NAME} · Android Keystore (StrongBox/TEE) 硬件加密 · .lanp v1 E2EE",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (availableUpdate != null) {
+                    Text(
+                        text = "发现新版本 v${availableUpdate.versionName}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                } else if (!updateStatusNote.isNullOrBlank()) {
+                    Text(
+                        text = updateStatusNote,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (availableUpdate != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onOpenUpdateDialog,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("更新到 v${availableUpdate.versionName}")
+                    }
+                    OutlinedButton(
+                        onClick = onCheckUpdates,
+                        enabled = !isCheckingUpdate
+                    ) {
+                        if (isCheckingUpdate) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Text("重新检查")
+                        }
+                    }
+                }
+            } else {
+                FilledTonalButton(
+                    onClick = onCheckUpdates,
+                    enabled = !isCheckingUpdate,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (isCheckingUpdate) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("正在检查...")
+                    } else {
+                        Text("检查更新")
+                    }
+                }
             }
         }
 

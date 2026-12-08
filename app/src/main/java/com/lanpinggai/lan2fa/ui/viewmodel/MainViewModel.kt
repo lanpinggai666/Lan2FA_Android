@@ -3,9 +3,11 @@ package com.lanpinggai.lan2fa.ui.viewmodel
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.lanpinggai.lan2fa.BuildConfig
 import com.lanpinggai.lan2fa.core.crypto.LanpCrypto
 import com.lanpinggai.lan2fa.core.crypto.PasswordHasher
 import com.lanpinggai.lan2fa.core.otp.OtpEngine
@@ -15,7 +17,10 @@ import com.lanpinggai.lan2fa.data.storage.IconRepository
 import com.lanpinggai.lan2fa.data.storage.VaultStorage
 import com.lanpinggai.lan2fa.data.sync.SyncApiClient
 import com.lanpinggai.lan2fa.data.sync.SyncConfig
+import com.lanpinggai.lan2fa.data.update.UpdateCheckResult
+import com.lanpinggai.lan2fa.data.update.UpdateRepository
 import com.lanpinggai.lan2fa.domain.model.AppSettings
+import com.lanpinggai.lan2fa.domain.model.AppUpdateRelease
 import com.lanpinggai.lan2fa.domain.model.AutoLockPolicy
 import com.lanpinggai.lan2fa.domain.model.DeletedAccountTombstone
 import com.lanpinggai.lan2fa.domain.model.OAuthPendingSession
@@ -27,11 +32,13 @@ import com.lanpinggai.lan2fa.domain.model.SyncProviderMode
 import com.lanpinggai.lan2fa.domain.model.SyncStatus
 import com.lanpinggai.lan2fa.domain.model.SyncVaultOptions
 import com.lanpinggai.lan2fa.domain.model.ThemeMode
+import com.lanpinggai.lan2fa.domain.model.UpdateDownloadState
 import com.lanpinggai.lan2fa.ui.components.BiometricHelper
 import com.lanpinggai.lan2fa.ui.components.ClipboardHelper
 import com.lanpinggai.lan2fa.ui.components.ImportCandidate
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -93,6 +100,8 @@ sealed interface ActiveDialog {
         val verifyHashHex: String? = null,
         val onSubmitted: (String) -> Unit
     ) : ActiveDialog
+
+    data object UpdateAvailable : ActiveDialog
 }
 
 enum class IdentityVerifyPurpose {
@@ -105,9 +114,16 @@ enum class IdentityVerifyPurpose {
 }
 
 sealed interface UiEvent {
-    data class ShowSnackbar(val message: String) : UiEvent
+    data class ShowSnackbar(
+        val message: String,
+        val actionLabel: String? = null,
+        val onAction: (() -> Unit)? = null
+    ) : UiEvent
     data class LaunchCustomTab(val url: String) : UiEvent
     data class LaunchCreateLanpDocument(val suggestedFileName: String) : UiEvent
+    data class LaunchApkInstaller(val apkFilePath: String, val fallbackUrl: String) : UiEvent
+    data object LaunchUnknownSourcesSettings : UiEvent
+    data class OpenExternalUrl(val url: String) : UiEvent
     data object RequestBiometricUnlock : UiEvent
     data object RequestBiometricVerifyDialog : UiEvent
 }
@@ -129,8 +145,14 @@ data class MainUiState(
     val hasCachedSyncPassword: Boolean = false,
     val syncStatusBanner: String? = null,
     val healthCheckStatus: String? = null,
+    val isCheckingUpdate: Boolean = false,
+    val availableUpdate: AppUpdateRelease? = null,
+    val updateDownloadState: UpdateDownloadState = UpdateDownloadState.Idle,
+    val updateStatusNote: String? = null,
     val activeDialog: ActiveDialog = ActiveDialog.None
 ) {
+    val hasVisibleUpdateBadge: Boolean
+        get() = availableUpdate != null && availableUpdate.versionName != settings.ignoredUpdateVersion
     val allGroups: List<String>
         get() = accounts.mapNotNull { it.group.trim().takeIf(String::isNotEmpty) }.distinct().sorted()
 
@@ -170,7 +192,8 @@ class MainViewModel @Inject constructor(
     private val vaultStorage: VaultStorage,
     private val iconRepository: IconRepository,
     private val syncApiClient: SyncApiClient,
-    private val qrImageDecoder: QrImageDecoder
+    private val qrImageDecoder: QrImageDecoder,
+    private val updateRepository: UpdateRepository
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(MainUiState())
@@ -188,6 +211,10 @@ class MainViewModel @Inject constructor(
     private var backgroundEnteredElapsedMs: Long = 0L
     private var suppressAutoLockExternalFlow: Boolean = false
     private var idleCheckJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
+    private var autoUpdateCheckedThisSession: Boolean = false
+    private var waitingForInstallPermission: Boolean = false
 
     init {
         bootstrap()
@@ -225,10 +252,13 @@ class MainViewModel @Inject constructor(
             if (loadedSettings.syncEnabled && loadedSettings.syncAutoEnabled && syncCredentials.hasAuthMaterial()) {
                 triggerAutoSyncIfConnected()
             }
+            triggerAutoUpdateCheckIfEligible()
         }
     }
 
     override fun onCleared() {
+        updateCheckJob?.cancel()
+        updateDownloadJob?.cancel()
         syncCredentials.clearSecure()
         pendingExportPassword?.fill('\u0000')
         pendingExportPassword = null
@@ -286,11 +316,17 @@ class MainViewModel @Inject constructor(
         }
         backgroundEnteredElapsedMs = 0L
         recordUserActivity()
+        if (waitingForInstallPermission) {
+            onUnknownSourcesPermissionReturned()
+        }
     }
 
     fun lockApp() {
         if (!_uiState.value.settings.isSecurityActive()) return
         idleCheckJob?.cancel()
+        updateCheckJob?.cancel()
+        updateDownloadJob?.cancel()
+        waitingForInstallPermission = false
         // Immediately wipe sensitive in-memory vault & credentials
         syncCredentials.clearSecure()
         tombstones.clear()
@@ -350,6 +386,7 @@ class MainViewModel @Inject constructor(
         }
         startIdleAutoLockWatcher()
         triggerAutoSyncIfConnected()
+        triggerAutoUpdateCheckIfEligible()
     }
 
     private fun startIdleAutoLockWatcher() {
@@ -1917,7 +1954,301 @@ class MainViewModel @Inject constructor(
         emitSnackbar("已退出")
     }
 
-    private fun emitSnackbar(message: String) {
-        _events.tryEmit(UiEvent.ShowSnackbar(message))
+    // -------------------------------------------------------------------------
+    // In-App Update Check, Verified Download & APK Installation
+    // -------------------------------------------------------------------------
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        recordUserActivity()
+        updateSettings { it.copy(autoCheckUpdates = enabled) }
+    }
+
+    fun triggerAutoUpdateCheckIfEligible() {
+        val state = _uiState.value
+        val settings = state.settings
+        if (state.isLocked || !settings.autoCheckUpdates || autoUpdateCheckedThisSession) return
+        val nowSec = System.currentTimeMillis() / 1000L
+        if (nowSec - settings.lastUpdateCheckTime < 24L * 3600L) return
+
+        autoUpdateCheckedThisSession = true
+        updateCheckJob?.cancel()
+        updateCheckJob = viewModelScope.launch {
+            val result = updateRepository.checkLatestRelease(BuildConfig.VERSION_NAME)
+            val checkedAt = System.currentTimeMillis() / 1000L
+            when (result) {
+                is UpdateCheckResult.Available -> {
+                    updateSettings { it.copy(lastUpdateCheckTime = checkedAt) }
+                    val release = result.release
+                    if (release.versionName == _uiState.value.settings.ignoredUpdateVersion) {
+                        return@launch
+                    }
+                    val dlState = resolveInitialDownloadState(release)
+                    _uiState.update {
+                        it.copy(
+                            availableUpdate = release,
+                            updateDownloadState = dlState,
+                            updateStatusNote = null
+                        )
+                    }
+                    emitSnackbar(
+                        message = "发现新版本 v${release.versionName}",
+                        actionLabel = "查看",
+                        onAction = ::openUpdateDialog
+                    )
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    updateSettings { it.copy(lastUpdateCheckTime = checkedAt) }
+                    _uiState.update {
+                        it.copy(
+                            availableUpdate = null,
+                            updateDownloadState = UpdateDownloadState.Idle
+                        )
+                    }
+                }
+                is UpdateCheckResult.Error -> Unit
+            }
+        }
+    }
+
+    fun checkForUpdatesManually() {
+        recordUserActivity()
+        if (_uiState.value.isCheckingUpdate) return
+        _uiState.update { it.copy(isCheckingUpdate = true, updateStatusNote = null) }
+
+        updateCheckJob?.cancel()
+        updateCheckJob = viewModelScope.launch {
+            val result = updateRepository.checkLatestRelease(BuildConfig.VERSION_NAME)
+            val checkedAt = System.currentTimeMillis() / 1000L
+            when (result) {
+                is UpdateCheckResult.Available -> {
+                    val release = result.release
+                    updateSettings {
+                        it.copy(
+                            lastUpdateCheckTime = checkedAt,
+                            ignoredUpdateVersion = if (it.ignoredUpdateVersion == release.versionName) "" else it.ignoredUpdateVersion
+                        )
+                    }
+                    val existingState = _uiState.value.updateDownloadState
+                    val sameActiveDownload = _uiState.value.availableUpdate?.versionName == release.versionName &&
+                        (existingState is UpdateDownloadState.Downloading || existingState is UpdateDownloadState.Verifying)
+                    val nextDlState = if (sameActiveDownload) {
+                        existingState
+                    } else {
+                        resolveInitialDownloadState(release)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            availableUpdate = release,
+                            updateDownloadState = nextDlState,
+                            updateStatusNote = null,
+                            activeDialog = ActiveDialog.UpdateAvailable
+                        )
+                    }
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    updateSettings { it.copy(lastUpdateCheckTime = checkedAt) }
+                    _uiState.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            availableUpdate = null,
+                            updateDownloadState = UpdateDownloadState.Idle,
+                            updateStatusNote = "已是最新版本"
+                        )
+                    }
+                    emitSnackbar("已是最新版本 (v${BuildConfig.VERSION_NAME})")
+                }
+                is UpdateCheckResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            updateStatusNote = result.message
+                        )
+                    }
+                    emitSnackbar(result.message)
+                }
+            }
+        }
+    }
+
+    fun openUpdateDialog() {
+        recordUserActivity()
+        val release = _uiState.value.availableUpdate ?: return
+        val dlState = _uiState.value.updateDownloadState
+        val refreshedState = if (dlState is UpdateDownloadState.ReadyToInstall && File(dlState.apkFilePath).isFile) {
+            dlState.copy(requiresUnknownSourcesPermission = !canInstallPackages())
+        } else if (dlState is UpdateDownloadState.ReadyToInstall) {
+            UpdateDownloadState.Idle
+        } else {
+            dlState
+        }
+        _uiState.update {
+            it.copy(
+                availableUpdate = release,
+                updateDownloadState = refreshedState,
+                activeDialog = ActiveDialog.UpdateAvailable
+            )
+        }
+    }
+
+    fun startUpdateDownloadOrInstall() {
+        recordUserActivity()
+        val release = _uiState.value.availableUpdate ?: return
+        val currentDl = _uiState.value.updateDownloadState
+
+        if (currentDl is UpdateDownloadState.ReadyToInstall && File(currentDl.apkFilePath).isFile) {
+            if (canInstallPackages()) {
+                _uiState.update {
+                    it.copy(
+                        updateDownloadState = currentDl.copy(requiresUnknownSourcesPermission = false)
+                    )
+                }
+                markExternalFlowStarted()
+                _events.tryEmit(UiEvent.LaunchApkInstaller(currentDl.apkFilePath, release.htmlUrl))
+            } else {
+                _uiState.update {
+                    it.copy(
+                        updateDownloadState = currentDl.copy(requiresUnknownSourcesPermission = true)
+                    )
+                }
+            }
+            return
+        }
+
+        if (updateDownloadJob?.isActive == true) return
+        updateDownloadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(updateDownloadState = UpdateDownloadState.Downloading(0L, release.apkSizeBytes))
+            }
+            try {
+                val res = updateRepository.downloadAndVerifyApk(
+                    release = release,
+                    onProgress = { downloaded, total ->
+                        _uiState.update { state ->
+                            if (state.updateDownloadState is UpdateDownloadState.Downloading) {
+                                state.copy(updateDownloadState = UpdateDownloadState.Downloading(downloaded, total))
+                            } else state
+                        }
+                    },
+                    onVerifying = {
+                        _uiState.update { state ->
+                            state.copy(updateDownloadState = UpdateDownloadState.Verifying)
+                        }
+                    }
+                )
+                res.fold(
+                    onSuccess = { apkFile ->
+                        val canInstall = canInstallPackages()
+                        _uiState.update {
+                            it.copy(
+                                updateDownloadState = UpdateDownloadState.ReadyToInstall(
+                                    apkFilePath = apkFile.absolutePath,
+                                    requiresUnknownSourcesPermission = !canInstall
+                                )
+                            )
+                        }
+                        if (canInstall) {
+                            markExternalFlowStarted()
+                            _events.tryEmit(UiEvent.LaunchApkInstaller(apkFile.absolutePath, release.htmlUrl))
+                        }
+                    },
+                    onFailure = { err ->
+                        _uiState.update {
+                            it.copy(
+                                updateDownloadState = UpdateDownloadState.Error(
+                                    err.message?.takeIf { m -> m.isNotBlank() } ?: "下载失败"
+                                )
+                            )
+                        }
+                    }
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.Idle) }
+    }
+
+    fun openUnknownSourcesSettings() {
+        recordUserActivity()
+        waitingForInstallPermission = true
+        markExternalFlowStarted()
+        _events.tryEmit(UiEvent.LaunchUnknownSourcesSettings)
+    }
+
+    fun onUnknownSourcesPermissionReturned() {
+        waitingForInstallPermission = false
+        val release = _uiState.value.availableUpdate ?: return
+        val dlState = _uiState.value.updateDownloadState as? UpdateDownloadState.ReadyToInstall ?: return
+        val apkFile = File(dlState.apkFilePath)
+        if (!apkFile.isFile) {
+            _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.Idle) }
+            return
+        }
+        val canInstall = canInstallPackages()
+        _uiState.update {
+            it.copy(updateDownloadState = dlState.copy(requiresUnknownSourcesPermission = !canInstall))
+        }
+        if (canInstall) {
+            markExternalFlowStarted()
+            _events.tryEmit(UiEvent.LaunchApkInstaller(apkFile.absolutePath, release.htmlUrl))
+        }
+    }
+
+    fun downloadUpdateInBrowser() {
+        recordUserActivity()
+        val url = _uiState.value.availableUpdate?.htmlUrl ?: UpdateRepository.RELEASES_PAGE_URL
+        markExternalFlowStarted()
+        _events.tryEmit(UiEvent.OpenExternalUrl(url))
+    }
+
+    fun ignoreCurrentUpdate() {
+        recordUserActivity()
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        val release = _uiState.value.availableUpdate
+        if (release != null) {
+            updateSettings { it.copy(ignoredUpdateVersion = release.versionName) }
+        }
+        updateRepository.cleanupUpdatesDir()
+        _uiState.update {
+            it.copy(
+                availableUpdate = null,
+                updateDownloadState = UpdateDownloadState.Idle,
+                activeDialog = ActiveDialog.None
+            )
+        }
+    }
+
+    private suspend fun resolveInitialDownloadState(release: AppUpdateRelease): UpdateDownloadState {
+        val cached = updateRepository.getVerifiedCachedApkIfPresent(release)
+        return if (cached != null) {
+            UpdateDownloadState.ReadyToInstall(
+                apkFilePath = cached.absolutePath,
+                requiresUnknownSourcesPermission = !canInstallPackages()
+            )
+        } else {
+            UpdateDownloadState.Idle
+        }
+    }
+
+    private fun canInstallPackages(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            appContext.packageManager.canRequestPackageInstalls()
+        } else {
+            true
+        }
+
+    private fun emitSnackbar(
+        message: String,
+        actionLabel: String? = null,
+        onAction: (() -> Unit)? = null
+    ) {
+        _events.tryEmit(UiEvent.ShowSnackbar(message, actionLabel, onAction))
     }
 }

@@ -65,7 +65,12 @@ data class AppSettings(
     val syncRemoteLockRequired: Boolean = false,
     val syncRemoteLockMode: Int = SyncLockMode.NONE.rank,
     val syncLastRevision: Long = 0L,
-    val syncLastTime: Long = 0L
+    val syncLastTime: Long = 0L,
+
+    // In-app update preferences (via GitHub Releases)
+    val autoCheckUpdates: Boolean = true,
+    val lastUpdateCheckTime: Long = 0L,
+    val ignoredUpdateVersion: String = ""
 ) {
     val themeMode: ThemeMode get() = ThemeMode.fromValue(theme)
     val autoLockPolicy: AutoLockPolicy get() = AutoLockPolicy.fromMinutes(autoLockMinutes)

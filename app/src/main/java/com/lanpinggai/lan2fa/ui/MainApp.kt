@@ -1,6 +1,8 @@
 package com.lanpinggai.lan2fa.ui
 
+import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -63,6 +65,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
@@ -84,11 +87,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lanpinggai.lan2fa.BuildConfig
 import com.lanpinggai.lan2fa.core.crypto.LanpCrypto
 import com.lanpinggai.lan2fa.core.crypto.PasswordHasher
 import com.lanpinggai.lan2fa.ui.components.AccountEditorSheet
@@ -99,6 +104,7 @@ import com.lanpinggai.lan2fa.ui.components.LockScreen
 import com.lanpinggai.lan2fa.ui.components.PasswordPromptDialog
 import com.lanpinggai.lan2fa.ui.components.QrCodeDialog
 import com.lanpinggai.lan2fa.ui.components.ScannerOverlay
+import com.lanpinggai.lan2fa.ui.components.UpdateDialog
 import com.lanpinggai.lan2fa.ui.components.VerifyIdentityDialog
 import com.lanpinggai.lan2fa.ui.screens.AccountsScreen
 import com.lanpinggai.lan2fa.ui.screens.ImportScreen
@@ -110,6 +116,9 @@ import com.lanpinggai.lan2fa.ui.viewmodel.ActiveDialog
 import com.lanpinggai.lan2fa.ui.viewmodel.MainViewModel
 import com.lanpinggai.lan2fa.ui.viewmodel.NavTab
 import com.lanpinggai.lan2fa.ui.viewmodel.UiEvent
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -182,13 +191,29 @@ fun MainApp(
         }
     }
 
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.onUnknownSourcesPermissionReturned()
+    }
+
     // One-shot UI events
     LaunchedEffect(Unit) {
+        var snackbarJob: Job? = null
         viewModel.events.collect { event ->
             when (event) {
                 is UiEvent.ShowSnackbar -> {
+                    snackbarJob?.cancel()
                     snackbarHostState.currentSnackbarData?.dismiss()
-                    snackbarHostState.showSnackbar(event.message)
+                    snackbarJob = launch {
+                        val res = snackbarHostState.showSnackbar(
+                            message = event.message,
+                            actionLabel = event.actionLabel
+                        )
+                        if (res == SnackbarResult.ActionPerformed) {
+                            event.onAction?.invoke()
+                        }
+                    }
                 }
                 is UiEvent.LaunchCustomTab -> {
                     val customTabs = CustomTabsIntent.Builder()
@@ -197,12 +222,68 @@ fun MainApp(
                     runCatching {
                         customTabs.launchUrl(context, Uri.parse(event.url))
                     }.onFailure {
-                        snackbarHostState.showSnackbar("无法登录")
+                        snackbarJob?.cancel()
+                        snackbarJob = launch { snackbarHostState.showSnackbar("无法登录") }
                         viewModel.cancelWebOAuthLogin()
                     }
                 }
                 is UiEvent.LaunchCreateLanpDocument -> {
                     createLanpLauncher.launch(event.suggestedFileName)
+                }
+                is UiEvent.LaunchApkInstaller -> {
+                    val apkFile = File(event.apkFilePath)
+                    val launched = if (apkFile.isFile) {
+                        runCatching {
+                            val contentUri = FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.fileprovider",
+                                apkFile
+                            )
+                            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            context.startActivity(installIntent)
+                            true
+                        }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                    if (!launched) {
+                        snackbarJob?.cancel()
+                        snackbarJob = launch {
+                            val res = snackbarHostState.showSnackbar(
+                                message = "无法调起系统安装器",
+                                actionLabel = "浏览器下载"
+                            )
+                            if (res == SnackbarResult.ActionPerformed) {
+                                viewModel.downloadUpdateInBrowser()
+                            }
+                        }
+                    }
+                }
+                UiEvent.LaunchUnknownSourcesSettings -> {
+                    val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                    }
+                    runCatching {
+                        unknownSourcesLauncher.launch(permIntent)
+                    }.onFailure {
+                        snackbarJob?.cancel()
+                        snackbarJob = launch { snackbarHostState.showSnackbar("无法打开安装未知应用权限设置") }
+                    }
+                }
+                is UiEvent.OpenExternalUrl -> {
+                    val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(event.url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching {
+                        context.startActivity(viewIntent)
+                    }.onFailure {
+                        snackbarJob?.cancel()
+                        snackbarJob = launch { snackbarHostState.showSnackbar("无法打开浏览器") }
+                    }
                 }
                 UiEvent.RequestBiometricUnlock -> {
                     if (activity != null && BiometricHelper.isStrongBiometricAvailable(context)) {
@@ -301,7 +382,8 @@ fun MainApp(
                                 NavTabIcon(
                                     item = item,
                                     selected = selected,
-                                    allCount = uiState.accounts.size
+                                    allCount = uiState.accounts.size,
+                                    hasUpdateBadge = uiState.hasVisibleUpdateBadge
                                 )
                             },
                             label = { Text(item.tab.label, maxLines = 1) }
@@ -409,7 +491,8 @@ fun MainApp(
                                         NavTabIcon(
                                             item = item,
                                             selected = selected,
-                                            allCount = uiState.accounts.size
+                                            allCount = uiState.accounts.size,
+                                            hasUpdateBadge = uiState.hasVisibleUpdateBadge
                                         )
                                     },
                                     label = {
@@ -533,7 +616,13 @@ fun MainApp(
                                 onRemovePassword = viewModel::onRequestRemoveAppPassword,
                                 onSelectAutoLockPolicy = viewModel::setAutoLockPolicy,
                                 onLockNow = viewModel::lockApp,
-                                onExportEncryptedLanp = viewModel::startEncryptedLanpExport
+                                onExportEncryptedLanp = viewModel::startEncryptedLanpExport,
+                                isCheckingUpdate = uiState.isCheckingUpdate,
+                                availableUpdate = uiState.availableUpdate,
+                                updateStatusNote = uiState.updateStatusNote,
+                                onToggleAutoCheckUpdates = viewModel::setAutoCheckUpdates,
+                                onCheckUpdates = viewModel::checkForUpdatesManually,
+                                onOpenUpdateDialog = viewModel::openUpdateDialog
                             )
                         }
                     }
@@ -710,6 +799,23 @@ fun MainApp(
                 onConfirm = dialog.onSubmitted
             )
         }
+
+        ActiveDialog.UpdateAvailable -> {
+            val release = uiState.availableUpdate
+            if (release != null) {
+                UpdateDialog(
+                    release = release,
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    downloadState = uiState.updateDownloadState,
+                    onStartDownloadOrInstall = viewModel::startUpdateDownloadOrInstall,
+                    onCancelDownload = viewModel::cancelUpdateDownload,
+                    onOpenUnknownSourcesSettings = viewModel::openUnknownSourcesSettings,
+                    onDownloadInBrowser = viewModel::downloadUpdateInBrowser,
+                    onIgnoreVersion = viewModel::ignoreCurrentUpdate,
+                    onDismiss = viewModel::dismissDialog
+                )
+            }
+        }
     }
 }
 
@@ -723,21 +829,30 @@ private data class NavItemSpec(
 private fun NavTabIcon(
     item: NavItemSpec,
     selected: Boolean,
-    allCount: Int
+    allCount: Int,
+    hasUpdateBadge: Boolean
 ) {
     val icon = if (selected) item.selectedIcon else item.unselectedIcon
-    if (item.tab == NavTab.ALL && allCount > 0) {
-        BadgedBox(
-            badge = {
-                Badge {
-                    Text(if (allCount > 99) "99+" else allCount.toString())
+    when {
+        item.tab == NavTab.ALL && allCount > 0 -> {
+            BadgedBox(
+                badge = {
+                    Badge {
+                        Text(if (allCount > 99) "99+" else allCount.toString())
+                    }
                 }
+            ) {
+                Icon(imageVector = icon, contentDescription = item.tab.label)
             }
-        ) {
+        }
+        item.tab == NavTab.SETTINGS && hasUpdateBadge -> {
+            BadgedBox(badge = { Badge() }) {
+                Icon(imageVector = icon, contentDescription = item.tab.label)
+            }
+        }
+        else -> {
             Icon(imageVector = icon, contentDescription = item.tab.label)
         }
-    } else {
-        Icon(imageVector = icon, contentDescription = item.tab.label)
     }
 }
 
