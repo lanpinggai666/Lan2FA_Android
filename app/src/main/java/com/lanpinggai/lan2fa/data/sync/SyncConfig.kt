@@ -18,6 +18,7 @@ object SyncConfig {
     const val AUTH_VERIFY_PATH = "/api/v1/auth/verify"
     const val AUTH_REVOKE_PATH = "/api/v1/auth/revoke"
     const val VAULT_PATH = "/api/v1/vault"
+    const val FORGET_PATH = "/forget"
 
     fun isOfficialConfigured(): Boolean = OFFICIAL_SERVER_BASE_URL.isNotBlank()
 }

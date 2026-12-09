@@ -319,6 +319,8 @@ fun MainApp(
             biometricCapability = biometricCap,
             hasAppPassword = uiState.settings.hasAppPassword(),
             errorMessage = uiState.lockError,
+            showForgetResetLink = uiState.settings.syncEnabled,
+            showSyncReloginButton = uiState.lockCanReloginSync,
             onUnlockWithPassword = { viewModel.unlockWithPassword(it) },
             onRequestBiometricUnlock = {
                 if (activity != null && biometricCap.isAvailable) {
@@ -332,7 +334,10 @@ fun MainApp(
                         onError = { viewModel.onBiometricUnlockError(it) }
                     )
                 }
-            }
+            },
+            onForgetResetClick = viewModel::openForgetSyncResetPage,
+            onReloginSyncClick = viewModel::startWebOAuthLogin,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
         )
         return
     }
@@ -754,6 +759,7 @@ fun MainApp(
                     }
                 },
                 onVerified = { viewModel.onIdentityVerified(dialog.purpose) },
+                onForgetReset = if (uiState.settings.syncEnabled) viewModel::openForgetSyncResetPage else null,
                 onDismiss = viewModel::dismissDialog
             )
         }
@@ -794,6 +800,9 @@ fun MainApp(
                 externalError = dialog.error,
                 verifySaltHex = dialog.verifySaltHex,
                 verifyHashHex = dialog.verifyHashHex,
+                onForgetReset = if (dialog.showForgetResetLink && uiState.settings.syncEnabled) {
+                    viewModel::openForgetSyncResetPage
+                } else null,
                 confirmButtonText = "确定",
                 onDismiss = viewModel::dismissDialog,
                 onConfirm = dialog.onSubmitted

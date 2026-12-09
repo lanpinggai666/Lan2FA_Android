@@ -52,6 +52,7 @@ data class AppSettings(
     val passwordSaltHex: String = "",
     val passwordHashHex: String = "",
     val autoLockMinutes: Int = AutoLockPolicy.LAUNCH_ONLY.minutes,
+    val localLockSetAt: Long = 0L,
 
     // Optional E2EE Cloud Sync metadata (OFF by default; tokens & keys live in Keystore sync_cred.enc)
     val syncEnabled: Boolean = false,
@@ -60,12 +61,14 @@ data class AppSettings(
     val syncServerUrl: String = "",
     val syncOAuthClientId: String = "",
     val syncAccountEmail: String = "",
+    val syncAccountUserId: Long = 0L,
     val syncDeviceId: String = "",
     val syncAutoEnabled: Boolean = true,
     val syncRemoteLockRequired: Boolean = false,
     val syncRemoteLockMode: Int = SyncLockMode.NONE.rank,
     val syncLastRevision: Long = 0L,
     val syncLastTime: Long = 0L,
+    val lastHandledResetAt: Long = 0L,
 
     // In-app update preferences (via GitHub Releases)
     val autoCheckUpdates: Boolean = true,

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -26,9 +27,11 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,8 +53,13 @@ fun LockScreen(
     biometricCapability: BiometricCapability,
     hasAppPassword: Boolean,
     errorMessage: String?,
+    showForgetResetLink: Boolean = false,
+    showSyncReloginButton: Boolean = false,
     onUnlockWithPassword: (String) -> Unit,
     onRequestBiometricUnlock: () -> Unit,
+    onForgetResetClick: () -> Unit = {},
+    onReloginSyncClick: () -> Unit = {},
+    snackbarHost: @Composable () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var password by remember { mutableStateOf("") }
@@ -190,7 +198,33 @@ fun LockScreen(
                         }
                     }
                 }
+
+                if (showSyncReloginButton) {
+                    OutlinedButton(
+                        onClick = onReloginSyncClick,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("重新登录云同步")
+                    }
+                }
+
+                if (showForgetResetLink) {
+                    TextButton(onClick = onForgetResetClick) {
+                        Text(
+                            text = "忘记密码 / 重置全平台应用锁",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
             }
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+        ) {
+            snackbarHost()
         }
     }
 }

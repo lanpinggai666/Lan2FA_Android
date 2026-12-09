@@ -25,9 +25,11 @@ import com.lanpinggai.lan2fa.domain.model.AutoLockPolicy
 import com.lanpinggai.lan2fa.domain.model.DeletedAccountTombstone
 import com.lanpinggai.lan2fa.domain.model.OAuthPendingSession
 import com.lanpinggai.lan2fa.domain.model.OtpAccount
+import com.lanpinggai.lan2fa.domain.model.SyncAccountInfo
 import com.lanpinggai.lan2fa.domain.model.SyncAuthMode
 import com.lanpinggai.lan2fa.domain.model.SyncCredentials
 import com.lanpinggai.lan2fa.domain.model.SyncLockMode
+import com.lanpinggai.lan2fa.domain.model.SyncLockResetPolicy
 import com.lanpinggai.lan2fa.domain.model.SyncProviderMode
 import com.lanpinggai.lan2fa.domain.model.SyncStatus
 import com.lanpinggai.lan2fa.domain.model.SyncVaultOptions
@@ -98,6 +100,7 @@ sealed interface ActiveDialog {
         val error: String? = null,
         val verifySaltHex: String? = null,
         val verifyHashHex: String? = null,
+        val showForgetResetLink: Boolean = false,
         val onSubmitted: (String) -> Unit
     ) : ActiveDialog
 
@@ -137,6 +140,7 @@ data class MainUiState(
     val selectedGroup: String? = null,
     val isLocked: Boolean = false,
     val lockError: String? = null,
+    val lockCanReloginSync: Boolean = false,
     val revealedMap: Map<String, RevealedCodeState> = emptyMap(),
     val hotpCooldownUntilMs: Map<String, Long> = emptyMap(),
     val isScannerOpen: Boolean = false,
@@ -213,8 +217,11 @@ class MainViewModel @Inject constructor(
     private var idleCheckJob: Job? = null
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
+    private var lockResetCheckJob: Job? = null
     private var autoUpdateCheckedThisSession: Boolean = false
     private var waitingForInstallPermission: Boolean = false
+    private var pendingForgetResetCheck: Boolean = false
+    private var checkedRemoteResetWhileUnlocked: Boolean = false
 
     init {
         bootstrap()
@@ -235,6 +242,9 @@ class MainViewModel @Inject constructor(
                     accounts = emptyList(),
                     isLocked = true
                 )
+            }
+            if (loadedSettings.syncEnabled) {
+                checkRemoteLockResetIfConnected()
             }
         } else {
             val bundle = vaultStorage.loadVaultData()
@@ -259,6 +269,7 @@ class MainViewModel @Inject constructor(
     override fun onCleared() {
         updateCheckJob?.cancel()
         updateDownloadJob?.cancel()
+        lockResetCheckJob?.cancel()
         syncCredentials.clearSecure()
         pendingExportPassword?.fill('\u0000')
         pendingExportPassword = null
@@ -301,12 +312,13 @@ class MainViewModel @Inject constructor(
     fun onAppResumed() {
         val wasExternal = suppressAutoLockExternalFlow
         suppressAutoLockExternalFlow = false
+        val wasAway = backgroundEnteredElapsedMs > 0L
         val settings = _uiState.value.settings
         if (!wasExternal &&
             settings.isSecurityActive() &&
             !_uiState.value.isLocked &&
             settings.autoLockMinutes > 0 &&
-            backgroundEnteredElapsedMs > 0L
+            wasAway
         ) {
             val awayMs = SystemClock.elapsedRealtime() - backgroundEnteredElapsedMs
             if (awayMs >= settings.autoLockMinutes * 60_000L) {
@@ -319,6 +331,16 @@ class MainViewModel @Inject constructor(
         if (waitingForInstallPermission) {
             onUnknownSourcesPermissionReturned()
         }
+        val shouldCheckReset = pendingForgetResetCheck ||
+            (_uiState.value.isLocked && wasAway) ||
+            (_uiState.value.activeDialog is ActiveDialog.VerifyIdentity ||
+                _uiState.value.activeDialog is ActiveDialog.SyncPasswordPrompt)
+        if (shouldCheckReset && settings.syncEnabled) {
+            pendingForgetResetCheck = false
+            checkRemoteLockResetIfConnected()
+        } else {
+            pendingForgetResetCheck = false
+        }
     }
 
     fun lockApp() {
@@ -326,7 +348,10 @@ class MainViewModel @Inject constructor(
         idleCheckJob?.cancel()
         updateCheckJob?.cancel()
         updateDownloadJob?.cancel()
+        lockResetCheckJob?.cancel()
         waitingForInstallPermission = false
+        pendingForgetResetCheck = false
+        checkedRemoteResetWhileUnlocked = false
         // Immediately wipe sensitive in-memory vault & credentials
         syncCredentials.clearSecure()
         tombstones.clear()
@@ -339,6 +364,7 @@ class MainViewModel @Inject constructor(
                 hotpCooldownUntilMs = emptyMap(),
                 isLocked = true,
                 lockError = null,
+                lockCanReloginSync = false,
                 isScannerOpen = false,
                 activeDialog = ActiveDialog.None
             )
@@ -368,7 +394,7 @@ class MainViewModel @Inject constructor(
         _uiState.update { it.copy(lockError = message) }
     }
 
-    private fun completeUnlock() {
+    private fun completeUnlock(skipAutoSync: Boolean = false) {
         val bundle = vaultStorage.loadVaultData()
         tombstones = bundle.tombstones.toMutableList()
         syncCredentials.clearSecure()
@@ -381,11 +407,14 @@ class MainViewModel @Inject constructor(
                 accounts = bundle.accounts,
                 isLocked = false,
                 lockError = null,
+                lockCanReloginSync = false,
                 hasCachedSyncPassword = syncCredentials.hasSyncPassword()
             )
         }
         startIdleAutoLockWatcher()
-        triggerAutoSyncIfConnected()
+        if (!skipAutoSync) {
+            triggerAutoSyncIfConnected()
+        }
         triggerAutoUpdateCheckIfEligible()
     }
 
@@ -895,7 +924,8 @@ class MainViewModel @Inject constructor(
         val settings = _uiState.value.settings
         if (enable) {
             if (settings.useBiometrics || settings.hasAppPassword()) {
-                updateSettings { it.copy(lockEnabled = true) }
+                val nowSec = nowUnixSeconds()
+                updateSettings { it.copy(lockEnabled = true, localLockSetAt = nowSec) }
                 reconcileCloudLockStateAfterSecurityChange(isDisablingLock = false)
             } else {
                 // Prompt user to set an initial app password (or they can turn on biometrics directly)
@@ -926,7 +956,8 @@ class MainViewModel @Inject constructor(
                 emitSnackbar(cap.unavailableMessage.ifBlank { "当前系统未录入或不支持指纹 / 人脸" })
                 return
             }
-            updateSettings { it.copy(lockEnabled = true, useBiometrics = true) }
+            val nowSec = nowUnixSeconds()
+            updateSettings { it.copy(lockEnabled = true, useBiometrics = true, localLockSetAt = nowSec) }
             emitSnackbar("已启用${cap.unlockLabel}")
             reconcileCloudLockStateAfterSecurityChange(isDisablingLock = false)
         } else {
@@ -980,14 +1011,20 @@ class MainViewModel @Inject constructor(
         val settings = _uiState.value.settings
         when (purpose) {
             IdentityVerifyPurpose.DISABLE_LOCK -> {
-                updateSettings { it.copy(lockEnabled = false) }
+                updateSettings { it.copy(lockEnabled = false, localLockSetAt = 0L) }
                 emitSnackbar("已关闭应用锁")
                 reconcileCloudLockStateAfterSecurityChange(isDisablingLock = true)
             }
             IdentityVerifyPurpose.DISABLE_BIOMETRICS -> {
                 val cap = BiometricHelper.getCapability(appContext)
                 val remainLock = settings.hasAppPassword()
-                updateSettings { it.copy(useBiometrics = false, lockEnabled = remainLock) }
+                updateSettings {
+                    it.copy(
+                        useBiometrics = false,
+                        lockEnabled = remainLock,
+                        localLockSetAt = if (remainLock) it.localLockSetAt else 0L
+                    )
+                }
                 emitSnackbar(if (remainLock) "已关闭${cap.unlockLabel}，保留应用密码" else "已关闭应用锁")
                 reconcileCloudLockStateAfterSecurityChange(isDisablingLock = true)
             }
@@ -998,7 +1035,8 @@ class MainViewModel @Inject constructor(
                     it.copy(
                         passwordSaltHex = "",
                         passwordHashHex = "",
-                        lockEnabled = remainLock
+                        lockEnabled = remainLock,
+                        localLockSetAt = if (remainLock) it.localLockSetAt else 0L
                     )
                 }
                 emitSnackbar(if (remainLock) "已移除应用密码，保留${cap.unlockLabel}" else "已关闭应用锁")
@@ -1025,11 +1063,13 @@ class MainViewModel @Inject constructor(
                 emitSnackbar("密码长度至少 ${PasswordHasher.MIN_PASSWORD_LENGTH} 位")
                 return@launch
             }
+            val nowSec = nowUnixSeconds()
             updateSettings {
                 it.copy(
                     lockEnabled = true,
                     passwordSaltHex = hashed.saltHex,
-                    passwordHashHex = hashed.hashHex
+                    passwordHashHex = hashed.hashHex,
+                    localLockSetAt = nowSec
                 )
             }
             _uiState.update { it.copy(activeDialog = ActiveDialog.None) }
@@ -1142,7 +1182,67 @@ class MainViewModel @Inject constructor(
             _uiState.update { it.copy(isSyncBusy = false, syncStatusBanner = null) }
 
             if (exchange.status != SyncStatus.OK) {
-                emitSnackbar(exchange.errorMessage.ifBlank { "登录失败" })
+                val msg = exchange.errorMessage.ifBlank { "登录失败" }
+                if (_uiState.value.isLocked) {
+                    _uiState.update { it.copy(lockError = msg) }
+                }
+                emitSnackbar(msg)
+                return@launch
+            }
+
+            val info = exchange.accountInfo
+            val prevSettings = _uiState.value.settings
+            val changedAccount = isDifferentSyncAccount(prevSettings, pending.serverBaseUrl, info)
+            val effectiveLastHandled = if (changedAccount) 0L else prevSettings.lastHandledResetAt
+            val resetUnack = SyncLockResetPolicy.isUnacknowledgedReset(
+                remoteLockMode = info.lockMode,
+                remoteLockResetAt = info.lockResetAt,
+                lastHandledResetAt = effectiveLastHandled,
+                localLockSetAt = prevSettings.localLockSetAt
+            )
+
+            updateSettings {
+                it.copy(
+                    syncEnabled = true,
+                    syncProviderMode = pending.providerMode.value,
+                    syncAuthMode = SyncAuthMode.WEB_OAUTH.value,
+                    syncAccountEmail = info.email.ifBlank { info.displayName.ifBlank { "已连接" } },
+                    syncAccountUserId = info.userId,
+                    syncRemoteLockMode = info.lockMode.rank,
+                    syncRemoteLockRequired = info.lockRequired,
+                    syncLastRevision = info.revision,
+                    lastHandledResetAt = if (changedAccount) 0L else it.lastHandledResetAt
+                )
+            }
+
+            if (_uiState.value.isLocked) {
+                if (resetUnack) {
+                    applyGlobalLockReset(
+                        resetAt = info.lockResetAt,
+                        newVaultKey = info.vaultKey,
+                        showToast = true,
+                        diskCredsIfLocked = exchange.credentials
+                    )
+                    orchestrateSync(
+                        remoteHasVaultHint = info.hasVault,
+                        remoteLockModeHint = SyncLockMode.NONE,
+                        silent = false,
+                        allowDowngrade = true,
+                        skipPreflightCheck = true
+                    )
+                } else {
+                    if (info.lockMode == SyncLockMode.NONE && info.lockResetAt > effectiveLastHandled) {
+                        updateSettings { it.copy(lastHandledResetAt = maxOf(it.lastHandledResetAt, info.lockResetAt)) }
+                    }
+                    vaultStorage.saveSyncCredentials(exchange.credentials)
+                    exchange.credentials.clearSecure()
+                    _uiState.update {
+                        it.copy(
+                            lockCanReloginSync = false,
+                            lockError = "云端尚未关闭应用锁，请先前往网页重置或输入密码解锁"
+                        )
+                    }
+                }
                 return@launch
             }
 
@@ -1150,18 +1250,26 @@ class MainViewModel @Inject constructor(
             syncCredentials = exchange.credentials
             vaultStorage.saveSyncCredentials(syncCredentials)
 
-            val info = exchange.accountInfo
-            updateSettings {
-                it.copy(
-                    syncEnabled = true,
-                    syncProviderMode = pending.providerMode.value,
-                    syncAuthMode = SyncAuthMode.WEB_OAUTH.value,
-                    syncAccountEmail = info.email.ifBlank { info.displayName.ifBlank { "已连接" } },
-                    syncRemoteLockMode = info.lockMode.rank,
-                    syncRemoteLockRequired = info.lockRequired,
-                    syncLastRevision = info.revision
+            if (resetUnack) {
+                applyGlobalLockReset(
+                    resetAt = info.lockResetAt,
+                    newVaultKey = info.vaultKey,
+                    showToast = true
                 )
+                orchestrateSync(
+                    remoteHasVaultHint = info.hasVault,
+                    remoteLockModeHint = SyncLockMode.NONE,
+                    silent = false,
+                    allowDowngrade = true,
+                    skipPreflightCheck = true
+                )
+                return@launch
             }
+
+            if (info.lockMode == SyncLockMode.NONE && info.lockResetAt > effectiveLastHandled) {
+                updateSettings { it.copy(lastHandledResetAt = maxOf(it.lastHandledResetAt, info.lockResetAt)) }
+            }
+
             _uiState.update { it.copy(hasCachedSyncPassword = syncCredentials.hasSyncPassword()) }
             emitSnackbar("正在同步...")
 
@@ -1172,7 +1280,8 @@ class MainViewModel @Inject constructor(
             orchestrateSync(
                 remoteHasVaultHint = info.hasVault,
                 remoteLockModeHint = info.lockMode,
-                silent = false
+                silent = false,
+                skipPreflightCheck = true
             )
         }
     }
@@ -1215,6 +1324,16 @@ class MainViewModel @Inject constructor(
             syncCredentials = tempCred
             vaultStorage.saveSyncCredentials(syncCredentials)
 
+            val prevSettings = _uiState.value.settings
+            val changedAccount = isDifferentSyncAccount(prevSettings, urlRes.normalizedUrl, info)
+            val effectiveLastHandled = if (changedAccount) 0L else prevSettings.lastHandledResetAt
+            val resetUnack = SyncLockResetPolicy.isUnacknowledgedReset(
+                remoteLockMode = info.lockMode,
+                remoteLockResetAt = info.lockResetAt,
+                lastHandledResetAt = effectiveLastHandled,
+                localLockSetAt = prevSettings.localLockSetAt
+            )
+
             updateSettings {
                 it.copy(
                     syncEnabled = true,
@@ -1222,18 +1341,42 @@ class MainViewModel @Inject constructor(
                     syncAuthMode = SyncAuthMode.API_KEY.value,
                     syncServerUrl = urlRes.normalizedUrl,
                     syncAccountEmail = info.email.ifBlank { info.displayName.ifBlank { "API Key" } },
+                    syncAccountUserId = info.userId,
                     syncRemoteLockMode = info.lockMode.rank,
                     syncRemoteLockRequired = info.lockRequired,
-                    syncLastRevision = info.revision
+                    syncLastRevision = info.revision,
+                    lastHandledResetAt = if (changedAccount) 0L else it.lastHandledResetAt
                 )
             }
+
+            if (resetUnack) {
+                applyGlobalLockReset(
+                    resetAt = info.lockResetAt,
+                    newVaultKey = info.vaultKey,
+                    showToast = true
+                )
+                orchestrateSync(
+                    remoteHasVaultHint = info.hasVault,
+                    remoteLockModeHint = SyncLockMode.NONE,
+                    silent = false,
+                    allowDowngrade = true,
+                    skipPreflightCheck = true
+                )
+                return@launch
+            }
+
+            if (info.lockMode == SyncLockMode.NONE && info.lockResetAt > effectiveLastHandled) {
+                updateSettings { it.copy(lastHandledResetAt = maxOf(it.lastHandledResetAt, info.lockResetAt)) }
+            }
+
             _uiState.update { it.copy(hasCachedSyncPassword = syncCredentials.hasSyncPassword()) }
             emitSnackbar("正在同步...")
 
             orchestrateSync(
                 remoteHasVaultHint = info.hasVault,
                 remoteLockModeHint = info.lockMode,
-                silent = false
+                silent = false,
+                skipPreflightCheck = true
             )
         }
     }
@@ -1259,7 +1402,13 @@ class MainViewModel @Inject constructor(
         ) return
         if (!syncCredentials.hasAuthMaterial()) return
         val effMode = state.settings.effectiveSyncLockMode()
-        if (effMode != SyncLockMode.NONE && !syncCredentials.hasSyncPassword()) return
+        if (effMode != SyncLockMode.NONE && !syncCredentials.hasSyncPassword()) {
+            if (!checkedRemoteResetWhileUnlocked) {
+                checkedRemoteResetWhileUnlocked = true
+                checkRemoteLockResetIfConnected()
+            }
+            return
+        }
 
         orchestrateSync(
             remoteHasVaultHint = true,
@@ -1279,7 +1428,8 @@ class MainViewModel @Inject constructor(
         overrideDecrypt: CharArray = CharArray(0),
         overrideEncrypt: CharArray = CharArray(0),
         forcePush: Boolean = false,
-        errorBanner: String? = null
+        errorBanner: String? = null,
+        skipPreflightCheck: Boolean = false
     ) {
         val settings = _uiState.value.settings
         if (!settings.syncEnabled || !syncCredentials.hasAuthMaterial()) {
@@ -1293,6 +1443,32 @@ class MainViewModel @Inject constructor(
             localLockMode
         } else {
             SyncLockMode.max(localLockMode, remoteLockModeHint)
+        }
+
+        val willNeedPrompt = when (effectiveLockMode) {
+            SyncLockMode.APP_PASSWORD -> overrideEncrypt.isEmpty() && !syncCredentials.hasSyncPassword()
+            SyncLockMode.SYNC_PASSWORD -> {
+                if (remoteHasVaultHint && remoteLockModeHint == SyncLockMode.APP_PASSWORD) {
+                    val hasDec = overrideDecrypt.isNotEmpty() || syncCredentials.hasSyncPassword()
+                    !hasDec || overrideEncrypt.isEmpty()
+                } else {
+                    val creatingNew = !remoteHasVaultHint || remoteLockModeHint != SyncLockMode.SYNC_PASSWORD
+                    !(overrideEncrypt.isNotEmpty() || (!creatingNew && syncCredentials.hasSyncPassword()))
+                }
+            }
+            SyncLockMode.NONE -> false
+        }
+
+        // Before prompting for App Lock / Sync Password, check /api/v1/auth/verify for global /forget reset
+        if (willNeedPrompt && !silent && !skipPreflightCheck) {
+            verifyRemoteLockResetBeforePrompt(
+                allowDowngrade = allowDowngrade,
+                overrideDecrypt = overrideDecrypt,
+                overrideEncrypt = overrideEncrypt,
+                forcePush = forcePush,
+                errorBanner = errorBanner
+            )
+            return
         }
 
         // State 2: APP_PASSWORD -> prompt once for App Lock Password (NEVER ask to set a separate Sync Password)
@@ -1321,6 +1497,7 @@ class MainViewModel @Inject constructor(
                             error = errorBanner,
                             verifySaltHex = if (verifyLocal) settings.passwordSaltHex else null,
                             verifyHashHex = if (verifyLocal) settings.passwordHashHex else null,
+                            showForgetResetLink = true,
                             onSubmitted = { entered ->
                                 _uiState.update { st -> st.copy(activeDialog = ActiveDialog.None) }
                                 if (overrideDecrypt.isNotEmpty()) {
@@ -1329,14 +1506,16 @@ class MainViewModel @Inject constructor(
                                         allowDowngrade = allowDowngrade,
                                         overrideDecrypt = overrideDecrypt,
                                         overrideEncrypt = entered.toCharArray(),
-                                        forcePush = forcePush
+                                        forcePush = forcePush,
+                                        skipPreflightCheck = true
                                     )
                                 } else {
                                     syncCredentials.setSyncPassword(entered)
                                     orchestrateSync(
                                         remoteHasVaultHint, remoteLockModeHint, silent = false,
                                         allowDowngrade = allowDowngrade,
-                                        forcePush = forcePush
+                                        forcePush = forcePush,
+                                        skipPreflightCheck = true
                                     )
                                 }
                             }
@@ -1371,6 +1550,7 @@ class MainViewModel @Inject constructor(
                                 label = "应用锁密码",
                                 requireConfirm = false,
                                 error = errorBanner,
+                                showForgetResetLink = true,
                                 onSubmitted = { oldAppPw ->
                                     _uiState.update { st -> st.copy(activeDialog = ActiveDialog.None) }
                                     orchestrateSync(
@@ -1380,7 +1560,8 @@ class MainViewModel @Inject constructor(
                                         allowDowngrade = false,
                                         overrideDecrypt = oldAppPw.toCharArray(),
                                         overrideEncrypt = overrideEncrypt,
-                                        forcePush = true
+                                        forcePush = true,
+                                        skipPreflightCheck = true
                                     )
                                 }
                             )
@@ -1411,7 +1592,8 @@ class MainViewModel @Inject constructor(
                                         allowDowngrade = false,
                                         overrideDecrypt = decSecret,
                                         overrideEncrypt = newSyncPw.toCharArray(),
-                                        forcePush = true
+                                        forcePush = true,
+                                        skipPreflightCheck = true
                                     )
                                 }
                             )
@@ -1442,6 +1624,7 @@ class MainViewModel @Inject constructor(
                                 label = "同步密码",
                                 requireConfirm = creatingNew,
                                 error = errorBanner,
+                                showForgetResetLink = !creatingNew,
                                 onSubmitted = { entered ->
                                     _uiState.update { st -> st.copy(activeDialog = ActiveDialog.None) }
                                     if (creatingNew) {
@@ -1452,7 +1635,8 @@ class MainViewModel @Inject constructor(
                                             allowDowngrade = allowDowngrade,
                                             overrideDecrypt = overrideDecrypt,
                                             overrideEncrypt = entered.toCharArray(),
-                                            forcePush = true
+                                            forcePush = true,
+                                            skipPreflightCheck = true
                                         )
                                     } else {
                                         syncCredentials.setSyncPassword(entered)
@@ -1461,7 +1645,8 @@ class MainViewModel @Inject constructor(
                                             remoteLockModeHint = remoteLockModeHint,
                                             silent = false,
                                             allowDowngrade = allowDowngrade,
-                                            forcePush = forcePush
+                                            forcePush = forcePush,
+                                            skipPreflightCheck = true
                                         )
                                     }
                                 }
@@ -1482,9 +1667,7 @@ class MainViewModel @Inject constructor(
             return
         }
 
-        val authMode = if (settings.providerMode == SyncProviderMode.SELF_HOSTED &&
-            settings.authMode == SyncAuthMode.API_KEY
-        ) SyncAuthMode.API_KEY else SyncAuthMode.WEB_OAUTH
+        val authMode = authModeFor(settings)
         val clientId = syncApiClient.resolveClientId(settings)
         val accountsSnap = _uiState.value.accounts
         val tombSnap = tombstones.toList()
@@ -1492,6 +1675,8 @@ class MainViewModel @Inject constructor(
         val syncOpts = SyncVaultOptions(
             localDeviceLockMode = localLockMode,
             knownRevision = settings.syncLastRevision,
+            localLockSetAt = settings.localLockSetAt,
+            lastHandledResetAt = settings.lastHandledResetAt,
             allowDowngrade = allowDowngrade,
             forcePush = forcePush,
             overrideDecryptSecret = overrideDecrypt.copyOf(),
@@ -1524,6 +1709,11 @@ class MainViewModel @Inject constructor(
             credCopy.clearSecure()
 
             when (result.status) {
+                SyncStatus.AUTH_FAILED -> {
+                    overrideDecrypt.fill('\u0000')
+                    overrideEncrypt.fill('\u0000')
+                    handleSyncAuthFailed(fromLockScreen = false, message = result.errorMessage)
+                }
                 SyncStatus.SYNC_PASSWORD_REQUIRED -> {
                     overrideDecrypt.fill('\u0000')
                     overrideEncrypt.fill('\u0000')
@@ -1542,7 +1732,8 @@ class MainViewModel @Inject constructor(
                             silent = false,
                             allowDowngrade = false,
                             forcePush = forcePush,
-                            errorBanner = banner
+                            errorBanner = banner,
+                            skipPreflightCheck = true
                         )
                     }
                 }
@@ -1562,7 +1753,8 @@ class MainViewModel @Inject constructor(
                             silent = false,
                             allowDowngrade = false,
                             overrideDecrypt = dec,
-                            forcePush = true
+                            forcePush = true,
+                            skipPreflightCheck = true
                         )
                     } else {
                         dec.fill('\u0000')
@@ -1585,7 +1777,8 @@ class MainViewModel @Inject constructor(
                             silent = false,
                             allowDowngrade = false,
                             forcePush = forcePush,
-                            errorBanner = msg
+                            errorBanner = msg,
+                            skipPreflightCheck = true
                         )
                     }
                 }
@@ -1602,17 +1795,26 @@ class MainViewModel @Inject constructor(
                         tombstones = result.mergedTombstones.toMutableList()
                         persistVault(result.mergedAccounts)
                     }
-                    val nowSec = System.currentTimeMillis() / 1000L
+                    val nowSec = nowUnixSeconds()
                     updateSettings {
                         it.copy(
                             syncLastRevision = result.newRevision,
                             syncLastTime = nowSec,
                             syncRemoteLockMode = result.remoteLockMode.rank,
-                            syncRemoteLockRequired = result.remoteLockRequired
+                            syncRemoteLockRequired = result.remoteLockRequired,
+                            lastHandledResetAt = maxOf(it.lastHandledResetAt, result.lockResetAt)
                         )
                     }
-                    vaultStorage.saveSyncCredentials(syncCredentials)
-                    _uiState.update { it.copy(hasCachedSyncPassword = syncCredentials.hasSyncPassword()) }
+                    if (result.lockResetTriggered) {
+                        applyGlobalLockReset(
+                            resetAt = result.lockResetAt,
+                            newVaultKey = null,
+                            showToast = true
+                        )
+                    } else {
+                        vaultStorage.saveSyncCredentials(syncCredentials)
+                        _uiState.update { it.copy(hasCachedSyncPassword = syncCredentials.hasSyncPassword()) }
+                    }
 
                     if (!silent) {
                         val msg = when {
@@ -1725,7 +1927,27 @@ class MainViewModel @Inject constructor(
                     if (credCopy.hasVaultKey()) syncCredentials.setVaultKey(String(credCopy.vaultKey))
                 }
                 credCopy.clearSecure()
+                if (info.status == SyncStatus.AUTH_FAILED) {
+                    handleSyncAuthFailed(fromLockScreen = false, message = info.errorMessage)
+                    return@launch
+                }
                 if (info.status != SyncStatus.OK) return@launch
+
+                val curSettings = _uiState.value.settings
+                if (info.lockMode == SyncLockMode.NONE && info.lockResetAt > curSettings.lastHandledResetAt) {
+                    if (SyncLockResetPolicy.isUnacknowledgedReset(
+                            remoteLockMode = info.lockMode,
+                            remoteLockResetAt = info.lockResetAt,
+                            lastHandledResetAt = curSettings.lastHandledResetAt,
+                            localLockSetAt = curSettings.localLockSetAt
+                        ) && curSettings.localSyncLockMode() != SyncLockMode.NONE
+                    ) {
+                        applyGlobalLockReset(info.lockResetAt, info.vaultKey, showToast = true)
+                        return@launch
+                    } else {
+                        updateSettings { it.copy(lastHandledResetAt = maxOf(it.lastHandledResetAt, info.lockResetAt)) }
+                    }
+                }
 
                 val desiredMode = SyncLockMode.max(localMode, info.otherDevicesLockMode)
                 if (desiredMode == SyncLockMode.NONE &&
@@ -1740,7 +1962,8 @@ class MainViewModel @Inject constructor(
                         allowDowngrade = true,
                         overrideDecrypt = syncCredentials.syncPassword.copyOf(),
                         overrideEncrypt = syncCredentials.vaultKey.copyOf(),
-                        forcePush = true
+                        forcePush = true,
+                        skipPreflightCheck = true
                     )
                 } else if (desiredMode == SyncLockMode.APP_PASSWORD &&
                     info.lockMode == SyncLockMode.SYNC_PASSWORD
@@ -1755,6 +1978,7 @@ class MainViewModel @Inject constructor(
                                 requireConfirm = false,
                                 verifySaltHex = settings.passwordSaltHex,
                                 verifyHashHex = settings.passwordHashHex,
+                                showForgetResetLink = true,
                                 onSubmitted = { appPw ->
                                     _uiState.update { st -> st.copy(activeDialog = ActiveDialog.None) }
                                     orchestrateSync(
@@ -1764,7 +1988,8 @@ class MainViewModel @Inject constructor(
                                         allowDowngrade = true,
                                         overrideDecrypt = syncCredentials.syncPassword.copyOf(),
                                         overrideEncrypt = appPw.toCharArray(),
-                                        forcePush = true
+                                        forcePush = true,
+                                        skipPreflightCheck = true
                                     )
                                 }
                             )
@@ -1839,7 +2064,9 @@ class MainViewModel @Inject constructor(
                     deviceId = settings.syncDeviceId,
                     options = SyncVaultOptions(
                         localDeviceLockMode = settings.localSyncLockMode(),
-                        knownRevision = settings.syncLastRevision
+                        knownRevision = settings.syncLastRevision,
+                        localLockSetAt = settings.localLockSetAt,
+                        lastHandledResetAt = settings.lastHandledResetAt
                     ),
                     localAccounts = _uiState.value.accounts,
                     localTombstones = tombstones.toList()
@@ -1848,14 +2075,32 @@ class MainViewModel @Inject constructor(
                     syncCredentials.setAccessToken(String(credPre.accessToken))
                     syncCredentials.setRefreshToken(String(credPre.refreshToken))
                     syncCredentials.tokenExpiresAt = credPre.tokenExpiresAt
+                    if (credPre.hasVaultKey()) {
+                        syncCredentials.setVaultKey(String(credPre.vaultKey))
+                    }
                 }
                 credPre.clearSecure()
+                if (preRes.status == SyncStatus.AUTH_FAILED) {
+                    _uiState.update { it.copy(isSyncBusy = false) }
+                    handleSyncAuthFailed(fromLockScreen = false, message = preRes.errorMessage)
+                    return@launch
+                }
                 if (preRes.status == SyncStatus.OK) {
                     if (preRes.localChanged) {
                         tombstones = preRes.mergedTombstones.toMutableList()
                         persistVault(preRes.mergedAccounts)
                     }
-                    updateSettings { it.copy(syncLastRevision = preRes.newRevision) }
+                    updateSettings {
+                        it.copy(
+                            syncLastRevision = preRes.newRevision,
+                            lastHandledResetAt = maxOf(it.lastHandledResetAt, preRes.lockResetAt)
+                        )
+                    }
+                    if (preRes.lockResetTriggered) {
+                        _uiState.update { it.copy(isSyncBusy = false) }
+                        applyGlobalLockReset(preRes.lockResetAt, newVaultKey = null, showToast = true)
+                        return@launch
+                    }
                 } else {
                     _uiState.update { it.copy(isSyncBusy = false) }
                     emitSnackbar(preRes.errorMessage.ifBlank { "Oppos，出错了" })
@@ -1888,24 +2133,42 @@ class MainViewModel @Inject constructor(
             credPush.clearSecure()
             _uiState.update { it.copy(isSyncBusy = false) }
 
-            if (pushRes.status == SyncStatus.OK) {
-                oldPw.fill('\u0000')
-                updateSettings {
-                    it.copy(
-                        syncLastRevision = pushRes.newRevision,
-                        syncLastTime = System.currentTimeMillis() / 1000L,
-                        syncRemoteLockMode = SyncLockMode.SYNC_PASSWORD.rank,
-                        syncRemoteLockRequired = true
+            when (pushRes.status) {
+                SyncStatus.OK -> {
+                    oldPw.fill('\u0000')
+                    updateSettings {
+                        it.copy(
+                            syncLastRevision = pushRes.newRevision,
+                            syncLastTime = nowUnixSeconds(),
+                            syncRemoteLockMode = SyncLockMode.SYNC_PASSWORD.rank,
+                            syncRemoteLockRequired = true
+                        )
+                    }
+                    vaultStorage.saveSyncCredentials(syncCredentials)
+                    _uiState.update { it.copy(hasCachedSyncPassword = true) }
+                    emitSnackbar("密码已更新")
+                }
+                SyncStatus.AUTH_FAILED -> {
+                    syncCredentials.setSyncPassword(oldPw)
+                    oldPw.fill('\u0000')
+                    handleSyncAuthFailed(fromLockScreen = false, message = pushRes.errorMessage)
+                }
+                SyncStatus.CONFLICT -> {
+                    syncCredentials.setSyncPassword(oldPw)
+                    oldPw.fill('\u0000')
+                    orchestrateSync(
+                        remoteHasVaultHint = true,
+                        remoteLockModeHint = SyncLockMode.NONE,
+                        silent = false,
+                        skipPreflightCheck = true
                     )
                 }
-                vaultStorage.saveSyncCredentials(syncCredentials)
-                _uiState.update { it.copy(hasCachedSyncPassword = true) }
-                emitSnackbar("密码已更新")
-            } else {
-                // Roll back cached sync password so subsequent sync still decrypts cloud cleanly
-                syncCredentials.setSyncPassword(oldPw)
-                oldPw.fill('\u0000')
-                emitSnackbar(pushRes.errorMessage.ifBlank { "修改密码失败" })
+                else -> {
+                    // Roll back cached sync password so subsequent sync still decrypts cloud cleanly
+                    syncCredentials.setSyncPassword(oldPw)
+                    oldPw.fill('\u0000')
+                    emitSnackbar(pushRes.errorMessage.ifBlank { "修改密码失败" })
+                }
             }
         }
     }
@@ -1914,9 +2177,7 @@ class MainViewModel @Inject constructor(
         recordUserActivity()
         val settings = _uiState.value.settings
         val urlRes = syncApiClient.resolveServerBaseUrl(settings)
-        val authMode = if (settings.providerMode == SyncProviderMode.SELF_HOSTED &&
-            settings.authMode == SyncAuthMode.API_KEY
-        ) SyncAuthMode.API_KEY else SyncAuthMode.WEB_OAUTH
+        val authMode = authModeFor(settings)
         val credCopy = syncCredentials.copy()
         val deviceId = settings.syncDeviceId
 
@@ -1928,10 +2189,12 @@ class MainViewModel @Inject constructor(
             it.copy(
                 syncEnabled = false,
                 syncAccountEmail = "",
+                syncAccountUserId = 0L,
                 syncLastRevision = 0L,
                 syncLastTime = 0L,
                 syncRemoteLockMode = SyncLockMode.NONE.rank,
-                syncRemoteLockRequired = false
+                syncRemoteLockRequired = false,
+                lastHandledResetAt = 0L
             )
         }
         _uiState.update {
@@ -1953,6 +2216,335 @@ class MainViewModel @Inject constructor(
 
         emitSnackbar("已退出")
     }
+
+    // -------------------------------------------------------------------------
+    // Global Lock Reset (`/forget`) & Revoked Session Recovery
+    // -------------------------------------------------------------------------
+
+    fun openForgetSyncResetPage() {
+        recordUserActivity()
+        val urlRes = syncApiClient.buildForgetResetUrl(_uiState.value.settings, focus = "sync")
+        if (!urlRes.valid) {
+            emitSnackbar(urlRes.error)
+            return
+        }
+        pendingForgetResetCheck = true
+        markExternalFlowStarted()
+        _events.tryEmit(UiEvent.OpenExternalUrl(urlRes.normalizedUrl))
+    }
+
+    private fun checkRemoteLockResetIfConnected() {
+        val state = _uiState.value
+        val settings = state.settings
+        if (!settings.syncEnabled) return
+        val urlRes = syncApiClient.resolveServerBaseUrl(settings)
+        if (!urlRes.valid) return
+        val authMode = authModeFor(settings)
+        val clientId = syncApiClient.resolveClientId(settings)
+        val lockedAtStart = state.isLocked
+
+        lockResetCheckJob?.cancel()
+        lockResetCheckJob = viewModelScope.launch {
+            val diskCred = if (lockedAtStart) {
+                withContext(Dispatchers.IO) { vaultStorage.loadSyncCredentials() }
+            } else {
+                syncCredentials.copy()
+            }
+            if (!diskCred.hasAuthMaterial()) {
+                diskCred.clearSecure()
+                if (lockedAtStart) {
+                    _uiState.update {
+                        it.copy(
+                            lockCanReloginSync = (authMode == SyncAuthMode.WEB_OAUTH),
+                            lockError = if (authMode == SyncAuthMode.WEB_OAUTH) {
+                                "云同步授权已失效，若已在网页重置安全设置，请重新登录云同步"
+                            } else it.lockError
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            val (info, credUpdated) = syncApiClient.verifyConnection(
+                serverBaseUrl = urlRes.normalizedUrl,
+                authMode = authMode,
+                inOutCred = diskCred,
+                clientId = clientId,
+                deviceId = settings.syncDeviceId,
+                requestVaultKey = false
+            )
+
+            if (credUpdated && !lockedAtStart) {
+                syncCredentials.setAccessToken(String(diskCred.accessToken))
+                syncCredentials.setRefreshToken(String(diskCred.refreshToken))
+                syncCredentials.tokenExpiresAt = diskCred.tokenExpiresAt
+                if (diskCred.hasVaultKey()) syncCredentials.setVaultKey(String(diskCred.vaultKey))
+                vaultStorage.saveSyncCredentials(syncCredentials)
+            } else if (credUpdated && lockedAtStart && info.status == SyncStatus.OK) {
+                withContext(Dispatchers.IO) { vaultStorage.saveSyncCredentials(diskCred) }
+            }
+
+            if (info.status == SyncStatus.AUTH_FAILED) {
+                diskCred.clearSecure()
+                handleSyncAuthFailed(fromLockScreen = lockedAtStart, message = info.errorMessage)
+                return@launch
+            }
+
+            if (info.status == SyncStatus.OK) {
+                val curSettings = _uiState.value.settings
+                val resetUnack = SyncLockResetPolicy.isUnacknowledgedReset(
+                    remoteLockMode = info.lockMode,
+                    remoteLockResetAt = info.lockResetAt,
+                    lastHandledResetAt = curSettings.lastHandledResetAt,
+                    localLockSetAt = curSettings.localLockSetAt
+                )
+                if (resetUnack && curSettings.localSyncLockMode() != SyncLockMode.NONE) {
+                    applyGlobalLockReset(
+                        resetAt = info.lockResetAt,
+                        newVaultKey = info.vaultKey,
+                        showToast = true,
+                        diskCredsIfLocked = if (lockedAtStart) diskCred else null
+                    )
+                    if (!lockedAtStart) diskCred.clearSecure()
+                    orchestrateSync(
+                        remoteHasVaultHint = info.hasVault,
+                        remoteLockModeHint = SyncLockMode.NONE,
+                        silent = !lockedAtStart,
+                        allowDowngrade = true,
+                        skipPreflightCheck = true
+                    )
+                    return@launch
+                } else if (info.lockMode == SyncLockMode.NONE && info.lockResetAt > curSettings.lastHandledResetAt) {
+                    updateSettings { it.copy(lastHandledResetAt = maxOf(it.lastHandledResetAt, info.lockResetAt)) }
+                }
+            }
+            diskCred.clearSecure()
+        }
+    }
+
+    private fun verifyRemoteLockResetBeforePrompt(
+        allowDowngrade: Boolean,
+        overrideDecrypt: CharArray,
+        overrideEncrypt: CharArray,
+        forcePush: Boolean,
+        errorBanner: String?
+    ) {
+        val settings = _uiState.value.settings
+        val urlRes = syncApiClient.resolveServerBaseUrl(settings)
+        if (!urlRes.valid) {
+            overrideDecrypt.fill('\u0000')
+            overrideEncrypt.fill('\u0000')
+            emitSnackbar(urlRes.error)
+            return
+        }
+        val authMode = authModeFor(settings)
+        val clientId = syncApiClient.resolveClientId(settings)
+        val credCopy = syncCredentials.copy()
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncBusy = true) }
+            val (info, credUpdated) = syncApiClient.verifyConnection(
+                serverBaseUrl = urlRes.normalizedUrl,
+                authMode = authMode,
+                inOutCred = credCopy,
+                clientId = clientId,
+                deviceId = settings.syncDeviceId,
+                requestVaultKey = false
+            )
+            _uiState.update { it.copy(isSyncBusy = false) }
+
+            if (credUpdated) {
+                syncCredentials.setAccessToken(String(credCopy.accessToken))
+                syncCredentials.setRefreshToken(String(credCopy.refreshToken))
+                syncCredentials.tokenExpiresAt = credCopy.tokenExpiresAt
+                if (credCopy.hasVaultKey()) syncCredentials.setVaultKey(String(credCopy.vaultKey))
+                vaultStorage.saveSyncCredentials(syncCredentials)
+            }
+            credCopy.clearSecure()
+
+            when (info.status) {
+                SyncStatus.OK -> {
+                    val cur = _uiState.value.settings
+                    val resetUnack = SyncLockResetPolicy.isUnacknowledgedReset(
+                        remoteLockMode = info.lockMode,
+                        remoteLockResetAt = info.lockResetAt,
+                        lastHandledResetAt = cur.lastHandledResetAt,
+                        localLockSetAt = cur.localLockSetAt
+                    )
+                    if (resetUnack && cur.localSyncLockMode() != SyncLockMode.NONE) {
+                        overrideDecrypt.fill('\u0000')
+                        overrideEncrypt.fill('\u0000')
+                        applyGlobalLockReset(info.lockResetAt, info.vaultKey, showToast = true)
+                        orchestrateSync(
+                            remoteHasVaultHint = info.hasVault,
+                            remoteLockModeHint = SyncLockMode.NONE,
+                            silent = false,
+                            allowDowngrade = true,
+                            forcePush = forcePush,
+                            skipPreflightCheck = true
+                        )
+                    } else {
+                        updateSettings {
+                            it.copy(
+                                syncRemoteLockMode = info.lockMode.rank,
+                                syncRemoteLockRequired = info.lockRequired,
+                                lastHandledResetAt = if (info.lockMode == SyncLockMode.NONE) {
+                                    maxOf(it.lastHandledResetAt, info.lockResetAt)
+                                } else it.lastHandledResetAt
+                            )
+                        }
+                        orchestrateSync(
+                            remoteHasVaultHint = info.hasVault,
+                            remoteLockModeHint = info.lockMode,
+                            silent = false,
+                            allowDowngrade = allowDowngrade,
+                            overrideDecrypt = overrideDecrypt,
+                            overrideEncrypt = overrideEncrypt,
+                            forcePush = forcePush,
+                            errorBanner = errorBanner,
+                            skipPreflightCheck = true
+                        )
+                    }
+                }
+                SyncStatus.AUTH_FAILED -> {
+                    overrideDecrypt.fill('\u0000')
+                    overrideEncrypt.fill('\u0000')
+                    handleSyncAuthFailed(fromLockScreen = false, message = info.errorMessage)
+                }
+                else -> {
+                    overrideDecrypt.fill('\u0000')
+                    overrideEncrypt.fill('\u0000')
+                    emitSnackbar(info.errorMessage.ifBlank { "云同步失败" })
+                }
+            }
+        }
+    }
+
+    private fun applyGlobalLockReset(
+        resetAt: Long,
+        newVaultKey: String?,
+        showToast: Boolean,
+        diskCredsIfLocked: SyncCredentials? = null
+    ) {
+        idleCheckJob?.cancel()
+        val wasLocked = _uiState.value.isLocked
+        val targetCreds = diskCredsIfLocked ?: syncCredentials
+        targetCreds.clearSyncPassword()
+        if (!newVaultKey.isNullOrBlank()) {
+            targetCreds.setVaultKey(newVaultKey)
+        }
+        vaultStorage.saveSyncCredentials(targetCreds)
+
+        updateSettings {
+            it.copy(
+                lockEnabled = false,
+                useBiometrics = false,
+                passwordSaltHex = "",
+                passwordHashHex = "",
+                localLockSetAt = 0L,
+                syncRemoteLockMode = SyncLockMode.NONE.rank,
+                syncRemoteLockRequired = false,
+                lastHandledResetAt = maxOf(it.lastHandledResetAt, resetAt)
+            )
+        }
+
+        _uiState.update { state ->
+            val dismissPrompt = state.activeDialog is ActiveDialog.VerifyIdentity ||
+                state.activeDialog is ActiveDialog.SyncPasswordPrompt
+            state.copy(
+                hasCachedSyncPassword = false,
+                lockError = null,
+                lockCanReloginSync = false,
+                activeDialog = if (dismissPrompt) ActiveDialog.None else state.activeDialog
+            )
+        }
+
+        if (wasLocked) {
+            completeUnlock(skipAutoSync = true)
+        } else {
+            // Ensure in-memory syncCredentials also drops syncPassword and carries the new vault_key
+            syncCredentials.clearSyncPassword()
+            if (!newVaultKey.isNullOrBlank()) {
+                syncCredentials.setVaultKey(newVaultKey)
+            }
+        }
+
+        if (showToast) {
+            emitSnackbar("已在其他端重置安全设置，全平台应用锁已关闭")
+        }
+    }
+
+    private fun handleSyncAuthFailed(fromLockScreen: Boolean, message: String) {
+        val settings = _uiState.value.settings
+        val authMode = authModeFor(settings)
+        if (fromLockScreen) {
+            val diskCred = vaultStorage.loadSyncCredentials()
+            diskCred.clearSecure()
+            vaultStorage.clearSyncCredentials()
+            _uiState.update {
+                it.copy(
+                    lockCanReloginSync = (authMode == SyncAuthMode.WEB_OAUTH),
+                    lockError = if (authMode == SyncAuthMode.WEB_OAUTH) {
+                        "云同步授权已失效，若已在网页重置安全设置，请重新登录云同步"
+                    } else {
+                        "API Key 已失效，请在网页重置后重新连接"
+                    }
+                )
+            }
+            return
+        }
+
+        syncCredentials.clearSecure()
+        vaultStorage.clearSyncCredentials()
+        updateSettings { it.copy(syncEnabled = false) }
+        _uiState.update { state ->
+            val dismissSyncPrompt = state.activeDialog is ActiveDialog.SyncPasswordPrompt
+            state.copy(
+                hasCachedSyncPassword = false,
+                syncStatusBanner = null,
+                activeDialog = if (dismissSyncPrompt) ActiveDialog.None else state.activeDialog
+            )
+        }
+        val msg = message.ifBlank { "登录凭证已失效，请重新登录云同步" }
+        if (authMode == SyncAuthMode.WEB_OAUTH) {
+            emitSnackbar(msg, actionLabel = "重新登录", onAction = ::startWebOAuthLogin)
+        } else {
+            emitSnackbar(msg, actionLabel = "去设置", onAction = { selectTab(NavTab.SYNC) })
+        }
+    }
+
+    private fun isDifferentSyncAccount(
+        prev: AppSettings,
+        newNormalizedUrl: String,
+        info: SyncAccountInfo
+    ): Boolean {
+        val prevHasIdentity = prev.syncAccountEmail.isNotBlank() ||
+            prev.syncAccountUserId > 0L ||
+            prev.syncServerUrl.isNotBlank()
+        if (prevHasIdentity) {
+            val prevUrl = syncApiClient.resolveServerBaseUrl(prev).normalizedUrl
+            if (prevUrl.isNotBlank() && !prevUrl.equals(newNormalizedUrl, ignoreCase = true)) {
+                return true
+            }
+        }
+        if (prev.syncAccountUserId > 0L && info.userId > 0L && prev.syncAccountUserId != info.userId) {
+            return true
+        }
+        if (prev.syncAccountEmail.isNotBlank() &&
+            info.email.isNotBlank() &&
+            !prev.syncAccountEmail.equals(info.email, ignoreCase = true)
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun authModeFor(settings: AppSettings): SyncAuthMode =
+        if (settings.providerMode == SyncProviderMode.SELF_HOSTED &&
+            settings.authMode == SyncAuthMode.API_KEY
+        ) SyncAuthMode.API_KEY else SyncAuthMode.WEB_OAUTH
+
+    private fun nowUnixSeconds(): Long = System.currentTimeMillis() / 1000L
 
     // -------------------------------------------------------------------------
     // In-App Update Check, Verified Download & APK Installation

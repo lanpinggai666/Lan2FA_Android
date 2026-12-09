@@ -14,6 +14,7 @@ import com.lanpinggai.lan2fa.domain.model.SyncAccountInfo
 import com.lanpinggai.lan2fa.domain.model.SyncAuthMode
 import com.lanpinggai.lan2fa.domain.model.SyncCredentials
 import com.lanpinggai.lan2fa.domain.model.SyncLockMode
+import com.lanpinggai.lan2fa.domain.model.SyncLockResetPolicy
 import com.lanpinggai.lan2fa.domain.model.SyncProviderMode
 import com.lanpinggai.lan2fa.domain.model.SyncStatus
 import com.lanpinggai.lan2fa.domain.model.SyncVaultOptions
@@ -112,6 +113,16 @@ class SyncApiClient(
         } else {
             settings.syncOAuthClientId.trim().ifBlank { SyncConfig.DEFAULT_SELF_HOSTED_CLIENT_ID }
         }
+    }
+
+    fun buildForgetResetUrl(settings: AppSettings, focus: String = "sync"): UrlValidationResult {
+        val base = resolveServerBaseUrl(settings)
+        if (!base.valid) return base
+        val safeFocus = if (focus == "account") "account" else "sync"
+        return UrlValidationResult(
+            valid = true,
+            normalizedUrl = "${base.normalizedUrl}${SyncConfig.FORGET_PATH}?focus=$safeFocus"
+        )
     }
 
     /**
@@ -285,6 +296,7 @@ class SyncApiClient(
                 accountInfo = SyncAccountInfo(
                     status = SyncStatus.OK,
                     httpStatus = resp.statusCode,
+                    userId = jr.getLong("user_id", 0L).coerceAtLeast(0L),
                     email = email,
                     displayName = jr.getStr("display_name"),
                     lockMode = lockMode,
@@ -292,6 +304,7 @@ class SyncApiClient(
                     lockRequired = lockMode != SyncLockMode.NONE,
                     hasVault = jr.getBool("has_vault", false),
                     revision = jr.getLong("revision", 0L).coerceAtLeast(0L),
+                    lockResetAt = jr.getLong("lock_reset_at", 0L).coerceAtLeast(0L),
                     vaultKey = vk
                 )
             }
@@ -375,6 +388,7 @@ class SyncApiClient(
         val lockReq = jr.getBool("lock_required", false)
         val lockMode = SyncLockMode.fromWire(jr.getStr("lock_mode"), lockReq)
         val otherMode = SyncLockMode.fromWire(jr.getStr("other_devices_lock_mode"), false)
+        val lockResetAt = jr.getLong("lock_reset_at", 0L).coerceAtLeast(0L)
         val vk = jr.getStr("vault_key")
         if (vk.isNotEmpty() && !PkceUtils.constantTimeEquals(vk, String(inOutCred.vaultKey))) {
             inOutCred.setVaultKey(vk)
@@ -384,6 +398,7 @@ class SyncApiClient(
         return SyncAccountInfo(
             status = SyncStatus.OK,
             httpStatus = resp.statusCode,
+            userId = jr.getLong("user_id", 0L).coerceAtLeast(0L),
             email = jr.getStr("email"),
             displayName = jr.getStr("display_name"),
             lockMode = lockMode,
@@ -391,6 +406,7 @@ class SyncApiClient(
             lockRequired = lockMode != SyncLockMode.NONE,
             hasVault = jr.getBool("has_vault", false),
             revision = jr.getLong("revision", 0L).coerceAtLeast(0L),
+            lockResetAt = lockResetAt,
             vaultKey = vk
         ) to credUpdated
     }
@@ -418,8 +434,10 @@ class SyncApiClient(
         val normUrl = urlCheck.normalizedUrl
         val vaultUrl = "$normUrl${SyncConfig.VAULT_PATH}"
         var credUpdated = false
+        var lockResetTriggered = false
+        var observedLockResetAt = 0L
 
-        for (attempt in 0 until 2) {
+        for (attempt in 0 until 3) {
             val (getResp, refreshed) = sendAuthorizedJson(
                 method = "GET",
                 fullUrl = vaultUrl,
@@ -448,6 +466,7 @@ class SyncApiClient(
             var otherDevicesLockMode = SyncLockMode.NONE
             var remoteRevision = 0L
             var remoteHasData = false
+            var remoteLockResetAt = 0L
 
             if (getResp.statusCode == 200 || getResp.statusCode == 404) {
                 val jr = parseJsonObject(getResp.body)
@@ -456,11 +475,31 @@ class SyncApiClient(
                     val lockReq = jr.getBool("lock_required", false)
                     remoteLockMode = SyncLockMode.fromWire(jr.getStr("lock_mode"), lockReq)
                     otherDevicesLockMode = SyncLockMode.fromWire(jr.getStr("other_devices_lock_mode"), false)
+                    remoteLockResetAt = jr.getLong("lock_reset_at", 0L).coerceAtLeast(0L)
 
                     val remoteVk = jr.getStr("vault_key")
                     if (remoteVk.isNotEmpty() && !PkceUtils.constantTimeEquals(remoteVk, String(inOutCred.vaultKey))) {
                         inOutCred.setVaultKey(remoteVk)
                         credUpdated = true
+                    }
+
+                    if (remoteLockMode == SyncLockMode.NONE && remoteLockResetAt > 0L) {
+                        observedLockResetAt = maxOf(observedLockResetAt, remoteLockResetAt)
+                        if (SyncLockResetPolicy.isUnacknowledgedReset(
+                                remoteLockMode = remoteLockMode,
+                                remoteLockResetAt = remoteLockResetAt,
+                                lastHandledResetAt = options.lastHandledResetAt,
+                                localLockSetAt = options.localLockSetAt
+                            )
+                        ) {
+                            if (options.localDeviceLockMode != SyncLockMode.NONE) {
+                                lockResetTriggered = true
+                            }
+                            if (inOutCred.hasSyncPassword()) {
+                                inOutCred.clearSyncPassword()
+                                credUpdated = true
+                            }
+                        }
                     }
 
                     if (getResp.statusCode == 200) {
@@ -568,7 +607,7 @@ class SyncApiClient(
 
                             remoteAccounts = parsedBundle.accounts
                             remoteTombstones = parsedBundle.tombstones
-                            if (!options.allowDowngrade) {
+                            if (!options.allowDowngrade && !lockResetTriggered) {
                                 remoteLockMode = SyncLockMode.max(remoteLockMode, parsedBundle.lockMode)
                             }
                         }
@@ -582,20 +621,24 @@ class SyncApiClient(
                 ) to credUpdated
             }
 
-            // 2. Compute effective 3-state lock mode
-            val deviceFloor = SyncLockMode.max(options.localDeviceLockMode, otherDevicesLockMode)
-            val effectiveLockMode = if (options.allowDowngrade) {
+            // 2. Compute effective 3-state lock mode (never re-escalate if remote /forget reset is active)
+            val effectiveLocalDeviceMode = if (lockResetTriggered) SyncLockMode.NONE else options.localDeviceLockMode
+            val allowDowngradeEffective = options.allowDowngrade || lockResetTriggered
+            val deviceFloor = SyncLockMode.max(effectiveLocalDeviceMode, otherDevicesLockMode)
+            val effectiveLockMode = if (allowDowngradeEffective) {
                 deviceFloor
             } else {
                 SyncLockMode.max(deviceFloor, remoteLockMode)
             }
+
+            val effectiveEncryptOverride = if (lockResetTriggered) CharArray(0) else options.overrideEncryptSecret
 
             // Special upgrade transition: remote vault is AppPassword-encrypted, while this device
             // enabled Biometric lock (SyncPassword) -> require caller to set a dedicated Sync Password.
             if (remoteHasData &&
                 remoteLockMode == SyncLockMode.APP_PASSWORD &&
                 effectiveLockMode == SyncLockMode.SYNC_PASSWORD &&
-                options.overrideEncryptSecret.isEmpty()
+                effectiveEncryptOverride.isEmpty()
             ) {
                 return@withContext SyncVaultResult(
                     status = SyncStatus.SYNC_UPGRADE_PASSWORD_REQUIRED,
@@ -610,8 +653,8 @@ class SyncApiClient(
             // Resolve outgoing encryption key
             val encryptKeyChars: CharArray
             if (effectiveLockMode == SyncLockMode.NONE) {
-                if (options.overrideEncryptSecret.isNotEmpty()) {
-                    encryptKeyChars = options.overrideEncryptSecret.copyOf()
+                if (effectiveEncryptOverride.isNotEmpty()) {
+                    encryptKeyChars = effectiveEncryptOverride.copyOf()
                 } else {
                     if (!inOutCred.hasVaultKey()) {
                         val (info, upd) = verifyConnectionInternal(
@@ -632,8 +675,8 @@ class SyncApiClient(
                     encryptKeyChars = inOutCred.vaultKey.copyOf()
                 }
             } else {
-                val chosen = if (options.overrideEncryptSecret.isNotEmpty()) {
-                    options.overrideEncryptSecret
+                val chosen = if (effectiveEncryptOverride.isNotEmpty()) {
+                    effectiveEncryptOverride
                 } else {
                     inOutCred.syncPassword
                 }
@@ -678,6 +721,8 @@ class SyncApiClient(
                     otherDevicesLockMode = otherDevicesLockMode,
                     remoteLockRequired = effectiveLockMode != SyncLockMode.NONE,
                     remoteHasVault = remoteHasData,
+                    lockResetAt = observedLockResetAt,
+                    lockResetTriggered = lockResetTriggered,
                     localChanged = merged.localChanged,
                     pushedToCloud = false,
                     mergedAccounts = merged.mergedAccounts,
@@ -710,7 +755,7 @@ class SyncApiClient(
             val putBody = buildJsonObject {
                 put("base_revision", remoteRevision)
                 put("device_id", deviceId)
-                put("device_lock_mode", options.localDeviceLockMode.wireValue)
+                put("device_lock_mode", effectiveLocalDeviceMode.wireValue)
                 put("lock_mode", effectiveLockMode.wireValue)
                 put("lock_enabled", effectiveLockMode != SyncLockMode.NONE)
                 put("checksum_sha256", sha256)
@@ -732,8 +777,8 @@ class SyncApiClient(
             if (!putResp.transportOk) {
                 return@withContext SyncVaultResult(SyncStatus.NETWORK_ERROR, errorMessage = putResp.error) to credUpdated
             }
-            if (putResp.statusCode == 409 && attempt == 0) {
-                // Optimistic concurrency or device lock conflict -> auto pull, merge & retry once!
+            if (putResp.statusCode == 409 && attempt < 2) {
+                // Optimistic concurrency or device lock conflict (including concurrent /forget) -> re-pull & retry!
                 continue
             }
             if (putResp.statusCode == 401 || putResp.statusCode == 403) {
@@ -766,6 +811,8 @@ class SyncApiClient(
                 otherDevicesLockMode = finalOtherMode,
                 remoteLockRequired = finalLockMode != SyncLockMode.NONE,
                 remoteHasVault = true,
+                lockResetAt = observedLockResetAt,
+                lockResetTriggered = lockResetTriggered,
                 localChanged = merged.localChanged,
                 pushedToCloud = true,
                 mergedAccounts = merged.mergedAccounts,
@@ -854,6 +901,9 @@ class SyncApiClient(
         }
         if (putResp.statusCode == 401 || putResp.statusCode == 403) {
             return@withContext SyncVaultResult(SyncStatus.AUTH_FAILED, errorMessage = "登录凭证已失效，请重新登录") to credUpdated
+        }
+        if (putResp.statusCode == 409) {
+            return@withContext SyncVaultResult(SyncStatus.CONFLICT, errorMessage = "同步版本冲突，正在重新同步") to credUpdated
         }
         if (putResp.statusCode !in 200..299) {
             val jr = parseJsonObject(putResp.body)

@@ -145,6 +145,7 @@ enum class SyncStatus {
     INVALID_SERVER_URL,
     NETWORK_ERROR,
     AUTH_FAILED,
+    CONFLICT,
     CANCELLED,
     SYNC_PASSWORD_REQUIRED,
     SYNC_UPGRADE_PASSWORD_REQUIRED,
@@ -153,9 +154,26 @@ enum class SyncStatus {
     SERVER_ERROR
 }
 
+/**
+ * Canonical rule deciding whether a server-side `/forget` reset (`lock_mode == "none"` with
+ * `lock_reset_at > 0`) supersedes this device's local App Lock / Sync Lock state.
+ */
+object SyncLockResetPolicy {
+    fun isUnacknowledgedReset(
+        remoteLockMode: SyncLockMode,
+        remoteLockResetAt: Long,
+        lastHandledResetAt: Long,
+        localLockSetAt: Long
+    ): Boolean = remoteLockMode == SyncLockMode.NONE &&
+        remoteLockResetAt > 0L &&
+        remoteLockResetAt > lastHandledResetAt &&
+        remoteLockResetAt >= localLockSetAt
+}
+
 data class SyncAccountInfo(
     val status: SyncStatus = SyncStatus.NETWORK_ERROR,
     val httpStatus: Int = 0,
+    val userId: Long = 0L,
     val email: String = "",
     val displayName: String = "",
     val lockMode: SyncLockMode = SyncLockMode.NONE,
@@ -163,6 +181,7 @@ data class SyncAccountInfo(
     val lockRequired: Boolean = false,
     val hasVault: Boolean = false,
     val revision: Long = 0L,
+    val lockResetAt: Long = 0L,
     val vaultKey: String = "",
     val errorMessage: String = ""
 )
@@ -170,6 +189,8 @@ data class SyncAccountInfo(
 data class SyncVaultOptions(
     val localDeviceLockMode: SyncLockMode = SyncLockMode.NONE,
     val knownRevision: Long = 0L,
+    val localLockSetAt: Long = 0L,
+    val lastHandledResetAt: Long = 0L,
     val allowDowngrade: Boolean = false,
     val forcePush: Boolean = false,
     val overrideDecryptSecret: CharArray = CharArray(0),
@@ -188,6 +209,8 @@ data class SyncVaultResult(
     val otherDevicesLockMode: SyncLockMode = SyncLockMode.NONE,
     val remoteLockRequired: Boolean = false,
     val remoteHasVault: Boolean = false,
+    val lockResetAt: Long = 0L,
+    val lockResetTriggered: Boolean = false,
     val localChanged: Boolean = false,
     val pushedToCloud: Boolean = false,
     val mergedAccounts: List<OtpAccount> = emptyList(),

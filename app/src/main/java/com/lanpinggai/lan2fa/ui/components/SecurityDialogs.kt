@@ -50,6 +50,7 @@ fun PasswordPromptDialog(
     confirmButtonText: String = "确定",
     verifySaltHex: String? = null,
     verifyHashHex: String? = null,
+    onForgetReset: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
@@ -121,6 +122,15 @@ fun PasswordPromptDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
+
+                if (onForgetReset != null) {
+                    TextButton(onClick = onForgetReset) {
+                        Text(
+                            text = "忘记密码 / 重置全平台应用锁",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
@@ -167,6 +177,7 @@ fun VerifyIdentityDialog(
     passwordHashHex: String,
     onRequestBiometric: () -> Unit,
     onVerified: () -> Unit,
+    onForgetReset: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val hasPassword = passwordSaltHex.isNotBlank() && passwordHashHex.isNotBlank()
@@ -238,6 +249,15 @@ fun VerifyIdentityDialog(
                         Icon(bioIcon, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.size(8.dp))
                         Text(biometricCapability.verifyButtonLabel)
+                    }
+                }
+
+                if (onForgetReset != null) {
+                    TextButton(onClick = onForgetReset) {
+                        Text(
+                            text = "忘记密码 / 重置全平台应用锁",
+                            style = MaterialTheme.typography.bodySmall
+                        )
                     }
                 }
             }
