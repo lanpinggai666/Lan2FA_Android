@@ -15,13 +15,13 @@ android {
     defaultConfig {
         val propVersionName = providers.gradleProperty("LAN2FA_VERSION_NAME").orNull?.takeIf { it.isNotBlank() }
         val propVersionCode = providers.gradleProperty("LAN2FA_VERSION_CODE").orNull?.toIntOrNull()
-        val defaultVersionCode = 1
+        val defaultVersionCode = 10002
 
         applicationId = "com.lanpinggai.lan2fa"
         minSdk = 26
         targetSdk = 35
         versionCode = maxOf(defaultVersionCode, propVersionCode ?: defaultVersionCode)
-        versionName = propVersionName ?: "1.0.0"
+        versionName = propVersionName ?: "1.0.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
